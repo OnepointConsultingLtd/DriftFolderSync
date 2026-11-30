@@ -65,14 +65,37 @@ jobs:
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           "$HOME/.cargo/bin/cargo" vendor --locked --versioned-dirs vendor > /dev/null
 
-      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+      # flatpak-builder is run directly (not via the flatpak-builder action,
+      # whose xvfb-run wrapper crashed intermittently with exit 139). One
+      # automatic retry covers transient crashes; the log tail is reported
+      # as an annotation if the build still fails.
+      - name: Build the Flatpak
+        run: |
+          flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          build() {
+            flatpak-builder --repo=repo --force-clean --disable-rofiles-fuse \
+              --install-deps-from=flathub --default-branch=stable --ccache \
+              build-dir flatpak/io.github.OnepointConsultingLtd.DriftFolderSync.yml > build.log 2>&1
+          }
+          rc=0; build || rc=$?
+          if [ "$rc" != 0 ]; then
+            echo "::warning::First build attempt failed (exit $rc); retrying once"
+            tail -n 20 build.log
+            build || {
+              msg="$(tail -n 40 build.log | sed -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+              echo "::error title=Flatpak build failed::${msg}"
+              exit 1
+            }
+          fi
+          tail -n 5 build.log
+          flatpak build-bundle repo "${{ steps.name.outputs.file }}" io.github.OnepointConsultingLtd.DriftFolderSync stable \
+            --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo
+
+      - uses: actions/upload-artifact@v4
         with:
-          manifest-path: flatpak/io.github.OnepointConsultingLtd.DriftFolderSync.yml
-          bundle: ${{ steps.name.outputs.file }}
-          # A restored flatpak-builder cache makes the builder crash (exit 139)
-          # in this image, so always build from scratch (about 10 minutes).
-          cache: false
-          upload-artifact: true
+          name: ${{ steps.name.outputs.file }}
+          path: ${{ steps.name.outputs.file }}
+          retention-days: 30
 
       - name: Checksum
         run: sha256sum "${{ steps.name.outputs.file }}" > "${{ steps.name.outputs.file }}.sha256"
