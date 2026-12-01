@@ -138,6 +138,12 @@ pub fn stat_checked(root: &Path, rel: &str, symlinks: SymlinkMode) -> std::io::R
     let kind = if ft.is_dir() {
         Kind::Dir
     } else if ft.is_file() {
+        // `<name>.rclonelink` is reserved for symlinks; a plain local file
+        // with that suffix is never synced (it would turn into a symlink, or
+        // collide with one, in the cloud).
+        if rel.ends_with(crate::tree::RCLONELINK) {
+            return Ok(None);
+        }
         Kind::File
     } else {
         return Ok(None); // sockets, fifos, devices

@@ -64,7 +64,7 @@ Compared with Drive for desktop (Windows/macOS):
 | No "test users only" or 7-day sign-in limits from a shared app | ✅ you use your own OAuth client, so no shared app needs Google verification ([details](#oauth-set-up)) |
 | Resumable uploads of large files, MD5 verification | ✅ |
 | Renames and moves without re-uploading | ✅ detected by inode locally and by file ID remotely |
-| Symbolic links | ✅ optional, compatible with `rclone --links` (`.rclonelink`) |
+| Symbolic links | ✅ optional, compatible with `rclone --links` (`.rclonelink`); when off, `.rclonelink` files in the cloud are left alone |
 | Streaming (files on demand) | ❌ needs a FUSE file system, which a Flatpak sandbox cannot mount. All synced files are stored locally, as in mirror mode. |
 | Google Photos backup | ❌ not implemented |
 

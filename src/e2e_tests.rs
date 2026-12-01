@@ -177,6 +177,27 @@ async fn upload_download_and_symlinks() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skipped_symlinks_leave_rclonelinks_alone() {
+    let h = setup_with(
+        |p| p.symlinks = crate::config::SymlinkMode::Skip,
+        |dir, folder| {
+            std::os::unix::fs::symlink("/etc/hosts", dir.join("hosts")).unwrap();
+            std::fs::write(dir.join("stray.rclonelink"), "/etc/x").unwrap();
+            fake().state.lock().unwrap().add(folder, "hosts.rclonelink", "application/octet-stream", b"/etc/hosts", None);
+        },
+    )
+    .await;
+    sync(&h).await;
+    // The cloud link is not downloaded as a plain file …
+    assert!(!local(&h, "hosts.rclonelink").exists());
+    assert!(local(&h, "hosts").symlink_metadata().unwrap().file_type().is_symlink());
+    // … and a local plain `.rclonelink` file is not uploaded.
+    assert!(remote_path(&h, "stray.rclonelink").is_none());
+    assert!(remote_path(&h, "hosts.rclonelink").is_some(), "cloud link untouched");
+    h.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn edits_both_ways_and_no_echo() {
     let h = setup(|_| {}).await;
     std::fs::write(local(&h, "f.txt"), "v1").unwrap();

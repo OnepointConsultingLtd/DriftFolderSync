@@ -42,12 +42,13 @@ pub fn local_name(f: &DriveFile, m: Mapping) -> Option<(String, Kind)> {
             GoogleDocsMode::Link => t.map(|t| (add_ext(&name, t.link_ext), Kind::Link)),
         };
     }
-    if m.symlinks == SymlinkMode::Rclonelink {
-        if let Some(stem) = name.strip_suffix(RCLONELINK) {
-            if !stem.is_empty() {
-                return Some((stem.to_string(), Kind::Symlink));
-            }
-        }
+    if let Some(stem) = name.strip_suffix(RCLONELINK) {
+        // A `.rclonelink` file is a symlink stored by rclone (or by us). With
+        // symlinks skipped it is ignored, never downloaded as a plain file.
+        return match m.symlinks {
+            SymlinkMode::Rclonelink if !stem.is_empty() => Some((stem.to_string(), Kind::Symlink)),
+            _ => None,
+        };
     }
     Some((name, Kind::File))
 }
@@ -346,6 +347,14 @@ mod tests {
         t.reindex(&HashMap::new());
         assert!(t.by_path("Docs/a.txt").is_none());
         assert_eq!(t.len(), 1);
+    }
+
+    #[test]
+    fn rclonelink_ignored_when_symlinks_skipped() {
+        let skip = Mapping { docs: GoogleDocsMode::Link, symlinks: SymlinkMode::Skip };
+        let f = file("l", "link.rclonelink", "root", "application/octet-stream");
+        assert_eq!(local_name(&f, skip), None);
+        assert_eq!(local_name(&f, M), Some(("link".into(), Kind::Symlink)));
     }
 
     #[test]

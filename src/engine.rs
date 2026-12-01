@@ -144,6 +144,46 @@ fn range_under<'a, V>(m: &'a BTreeMap<String, V>, prefix: &str) -> impl Iterator
     m.range(start..end)
 }
 
+/// Version 0.1.1 and earlier downloaded rclone's `<name>.rclonelink` files
+/// as plain files when symlinks were skipped, next to the real symlinks.
+/// Such files are now ignored on both sides; this removes the local copies
+/// that are exactly as downloaded (the cloud copy is untouched) and forgets
+/// their sync records. Copies modified since are left in place.
+fn remove_stray_rclonelinks(db: &Db, pair: &str, root: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let stray: Vec<(String, Entry)> = db
+        .load_entries(pair)?
+        .into_iter()
+        .filter(|(p, e)| e.kind == Kind::File && p.ends_with(RCLONELINK))
+        .collect();
+    if stray.is_empty() {
+        return Ok(());
+    }
+    let mut removed = 0;
+    let mut kept = vec![];
+    for (p, e) in &stray {
+        let full = root.join(p);
+        let unchanged = std::fs::symlink_metadata(&full).is_ok_and(|md| {
+            md.file_type().is_file()
+                && md.len() == e.size
+                && md.mtime() * 1_000_000_000 + md.mtime_nsec() == e.mtime_ns
+                && e.md5.as_ref().is_none_or(|m| util::md5_file(&full).is_ok_and(|x| &x == m))
+        });
+        if unchanged && std::fs::remove_file(&full).is_ok() {
+            removed += 1;
+        } else if full.symlink_metadata().is_ok() {
+            kept.push(p.as_str());
+        }
+    }
+    let ops: Vec<Op> = stray.iter().map(|(p, _)| Op::DelEntry(p.clone())).collect();
+    db.apply(pair, &ops)?;
+    info!(pair = %pair, "removed {removed} local .rclonelink copies downloaded by an earlier version");
+    if !kept.is_empty() {
+        warn!(pair = %pair, "left {} modified .rclonelink files in place (no longer synced): {:?}", kept.len(), kept);
+    }
+    Ok(())
+}
+
 impl Engine {
     async fn init(env: Arc<Env>) -> Result<Self> {
         let cfg = &env.cfg;
@@ -201,6 +241,9 @@ impl Engine {
                 drive.resolve_folder(&top, &cfg.remote, create).await?
             }
         };
+        if stored_root.is_some() {
+            remove_stray_rclonelinks(&env.db, &name, &cfg.local)?;
+        }
         let stored_map = env.db.get_kv(&name, "mapping")?;
         let map_sig = format!("{:?}/{:?}", cfg.google_docs, cfg.symlinks);
         if stored_root.is_none() || stored_map.as_deref() != Some(map_sig.as_str()) {
@@ -1838,4 +1881,51 @@ async fn download(
         _ => Some(format!("Downloaded: {p} ({})", util::human_bytes(l.size))),
     };
     Ok(Done { remote: Some(f), entry: Some(entry), msg, down: 1, ..Default::default() })
+}
+
+#[cfg(test)]
+mod stray_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn removes_only_unmodified_stray_rclonelinks() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Db::open(&d.path().join("s.db")).unwrap();
+        let entry = |p: &str| {
+            let full = root.join(p);
+            let md = std::fs::symlink_metadata(&full).unwrap();
+            Entry {
+                kind: Kind::File,
+                remote_id: p.into(),
+                size: md.len(),
+                mtime_ns: md.mtime() * 1_000_000_000 + md.mtime_nsec(),
+                inode: md.ino(),
+                md5: Some(util::md5_file(&full).unwrap()),
+                remote_fp: String::new(),
+            }
+        };
+        std::os::unix::fs::symlink("/etc/x", root.join("a.yaml")).unwrap();
+        std::fs::write(root.join("a.yaml.rclonelink"), "/etc/x").unwrap();
+        std::fs::write(root.join("b.yaml.rclonelink"), "/etc/y").unwrap();
+        std::fs::write(root.join("c.txt"), "keep").unwrap();
+        let ops = vec![
+            Op::PutEntry("a.yaml.rclonelink".into(), entry("a.yaml.rclonelink")),
+            Op::PutEntry("b.yaml.rclonelink".into(), entry("b.yaml.rclonelink")),
+            Op::PutEntry("c.txt".into(), entry("c.txt")),
+        ];
+        db.apply("p", &ops).unwrap();
+        // b was edited after the download: it must be left alone.
+        std::fs::write(root.join("b.yaml.rclonelink"), "/etc/yy").unwrap();
+
+        remove_stray_rclonelinks(&db, "p", &root).unwrap();
+        assert!(!root.join("a.yaml.rclonelink").exists());
+        assert!(root.join("a.yaml").symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(root.join("b.yaml.rclonelink").exists());
+        assert!(root.join("c.txt").exists());
+        let left: Vec<String> = db.load_entries("p").unwrap().into_keys().collect();
+        assert_eq!(left, vec!["c.txt".to_string()]);
+    }
 }
