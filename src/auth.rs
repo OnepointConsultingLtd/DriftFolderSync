@@ -54,16 +54,27 @@ struct TokenError {
     error_description: String,
 }
 
-/// Opens a URL in the user's browser (portal first, then xdg-open).
+/// Opens a URL in the user's browser, or a `file://` URL (file or folder)
+/// in its default application: portal first, then xdg-open.
 pub async fn open_url(url: &str) -> bool {
-    if let Ok(uri) = ashpd::Uri::parse(url) {
-        let r = ashpd::desktop::open_uri::OpenFileRequest::default()
-            .ask(false)
-            .send_uri(&uri)
-            .await;
-        if r.is_ok() {
-            return true;
-        }
+    use ashpd::desktop::open_uri::OpenFileRequest;
+    // The portal refuses `file://` URIs from sandboxed apps; local files and
+    // folders must be passed as a file descriptor instead. The request is
+    // only accepted once the portal's Response says so.
+    let local = url::Url::parse(url).ok().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok());
+    let r = match &local {
+        Some(path) => match std::fs::File::open(path) {
+            Ok(f) => OpenFileRequest::default().ask(false).send_file(&f).await,
+            Err(_) => return false,
+        },
+        None => match ashpd::Uri::parse(url) {
+            Ok(uri) => OpenFileRequest::default().ask(false).send_uri(&uri).await,
+            Err(_) => return false,
+        },
+    };
+    match r.map(|req| req.response()) {
+        Ok(Ok(())) => return true,
+        Ok(Err(e)) | Err(e) => tracing::debug!("portal could not open {url}: {e}"),
     }
     tokio::process::Command::new("xdg-open")
         .arg(url)
