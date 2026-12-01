@@ -36,6 +36,9 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.2" date="2026-12-01">
+      <description><p>Fixes: with symlinks skipped, rclone's .rclonelink files are no longer downloaded as plain files (stray copies from 0.1.1 are removed on start-up); "Open log file" and "Open folder" now work in the Flatpak.</p></description>
+    </release>
     <release version="0.1.1" date="2026-11-27">
       <description><p>First published release: settings and status window, real-time and batched two-way sync, multiple accounts.</p></description>
     </release>
