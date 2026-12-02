@@ -66,7 +66,7 @@ Compared with Drive for desktop (Windows/macOS):
 | Resumable uploads of large files, MD5 verification | ✅ |
 | Renames and moves without re-uploading | ✅ detected by inode locally and by file ID remotely |
 | Symbolic links | ✅ optional, compatible with `rclone --links` (`.rclonelink`); when off, `.rclonelink` files in the cloud are left alone |
-| Streaming (files on demand) | 🚧 in development (see [the design](docs/design/files-on-demand.md)); all synced files are stored locally for now |
+| Streaming (files on demand) | 🚧 read-only preview: `driftfoldersync folder add … --on-demand` mounts an **empty** folder showing the whole cloud tree and downloads files when opened. Writing, offline pinning and the file-manager integration are in progress ([design](docs/design/files-on-demand.md)) |
 | Google Photos backup | ❌ not implemented |
 
 ## Install

@@ -19,6 +19,7 @@ toml = "1"
 toml_edit = "0.25"
 clap = { version = "4", features = ["derive"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
+fuser = "0.19"
 inotify = { version = "0.11", default-features = false }
 oo7 = { version = "0.6", default-features = false, features = ["tokio", "native_crypto"] }
 ksni = { version = "0.3", default-features = false, features = ["tokio"] }

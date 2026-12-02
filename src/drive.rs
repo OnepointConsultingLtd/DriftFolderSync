@@ -49,7 +49,7 @@ const SIMPLE_UPLOAD_LIMIT: u64 = 5 * 1024 * 1024;
 /// Must be a multiple of 256 KiB.
 const CHUNK: usize = 8 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DriveFile {
     pub id: String,

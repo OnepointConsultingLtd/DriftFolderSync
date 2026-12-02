@@ -73,7 +73,11 @@ async fn setup_with(tweak: impl FnOnce(&mut SyncPair), pre: impl FnOnce(&Path, &
         max_transfers: 3,
     };
     let (tx, rx) = mpsc::unbounded_channel();
-    let task = tokio::spawn(engine::run(env, rx));
+    let task = if env.cfg.files_on_demand {
+        tokio::spawn(crate::ondemand::run(env, rx))
+    } else {
+        tokio::spawn(engine::run(env, rx))
+    };
     let h = H { dir, name, folder, tx, status, task };
     wait_idle(&h, 0).await;
     h
@@ -460,4 +464,107 @@ async fn review_remote_folder_delete_trashes_settling_local_file() {
     let survived = local(&h, "d/new-work.txt").exists() || remote_path(&h, "d/new-work.txt").is_some();
     h.task.abort();
     assert!(survived, "unsynced local file was trashed with its folder");
+}
+
+fn fuse_available() -> bool {
+    std::path::Path::new("/dev/fuse").exists()
+        && std::process::Command::new("fusermount3").arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_on_demand_read_only() {
+    if !fuse_available() {
+        eprintln!("skipping: FUSE is not available here");
+        return;
+    }
+    let big = vec![7u8; 3 << 20];
+    let h = setup_with(
+        |p| p.files_on_demand = true,
+        |_, folder| {
+            let mut s = fake().state.lock().unwrap();
+            s.add(folder, "a.txt", "text/plain", b"hello", Some("2024-05-01T10:00:00.000Z"));
+            let sub = s.add(folder, "sub", FOLDER_MIME, b"", None);
+            s.add(&sub, "big.bin", "application/octet-stream", &big, None);
+            s.add(folder, "secret.txt", "text/plain", b"not for indexers", None);
+        },
+    )
+    .await;
+    let root = h.dir.path().to_path_buf();
+    let run = |root: PathBuf, f: fn(&Path) -> Result<(), String>| async move {
+        tokio::task::spawn_blocking(move || f(&root)).await.unwrap()
+    };
+
+    // The whole tree is visible with real sizes and dates, nothing downloaded.
+    run(root.clone(), |r| {
+        use std::os::unix::fs::MetadataExt;
+        let mut names: Vec<String> =
+            std::fs::read_dir(r).map_err(|e| e.to_string())?.map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["a.txt", "secret.txt", "sub"]);
+        let md = std::fs::metadata(r.join("sub/big.bin")).map_err(|e| e.to_string())?;
+        assert_eq!(md.len(), 3 << 20);
+        assert_eq!(md.blocks(), 0, "not downloaded yet");
+        let a = std::fs::metadata(r.join("a.txt")).unwrap();
+        assert_eq!(a.mtime(), 1714557600);
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Indexers get nothing that isn't downloaded already.
+    let bin_dir = tempfile::tempdir().unwrap();
+    let indexer = bin_dir.path().join("baloo_file");
+    std::fs::copy("/bin/cat", &indexer).unwrap();
+    let out = std::process::Command::new(&indexer).arg(root.join("secret.txt")).output().unwrap();
+    assert!(!out.status.success(), "an indexer must not trigger a download");
+
+    // Opening downloads; the content is then cached.
+    run(root.clone(), |r| {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(std::fs::read(r.join("a.txt")).unwrap(), b"hello");
+        assert_eq!(std::fs::read(r.join("sub/big.bin")).unwrap().len(), 3 << 20);
+        std::thread::sleep(Duration::from_millis(1100)); // attributes are cached for 1 s
+        assert!(std::fs::metadata(r.join("sub/big.bin")).unwrap().blocks() > 0);
+        assert_eq!(std::fs::read(r.join("a.txt")).unwrap(), b"hello");
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let cached = std::fs::read_dir(crate::ondemand::cache_dir(&h.name))
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "fp"))
+        .count();
+    assert_eq!(cached, 2, "each opened file is cached once; unopened ones are not downloaded");
+
+    // Writing is refused (read-only for now).
+    run(root.clone(), |r| {
+        let e = std::fs::write(r.join("new.txt"), "x").unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EROFS), "{e}");
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Cloud changes appear after the next poll.
+    let a = remote_path(&h, "a.txt").unwrap();
+    {
+        let mut st = fake().state.lock().unwrap();
+        st.set_content(&a.id, b"hello again");
+        st.add(&h.folder, "late.txt", "text/plain", b"late", None);
+    }
+    sync(&h).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await; // the kernel's attribute cache
+    run(root.clone(), |r| {
+        assert_eq!(std::fs::read(r.join("a.txt")).unwrap(), b"hello again");
+        assert_eq!(std::fs::read(r.join("late.txt")).unwrap(), b"late");
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Shutting down unmounts.
+    h.tx.send(Command::Shutdown).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(10), h.task).await;
+    let _ = std::fs::remove_dir_all(crate::ondemand::cache_dir(&h.name));
+    assert!(std::fs::read_dir(&root).unwrap().next().is_none(), "unmounted: the folder is empty again");
 }

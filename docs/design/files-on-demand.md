@@ -1,6 +1,9 @@
 # Files on demand: design
 
-Status: design agreed, prototype of the mount path done; not yet implemented.
+Status: phase 1 implemented (read-only mount, on-demand download, cache,
+indexer/thumbnailer policy). Packaging has since moved to an AppImage, so the
+Flatpak host helper below is no longer needed: the daemon mounts directly with
+`fusermount3` and reads `/proc` itself.
 
 ## Goal
 

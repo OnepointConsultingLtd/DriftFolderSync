@@ -154,7 +154,11 @@ fn start_pairs(
             max_transfers: cfg.general.max_concurrent_transfers,
         };
         info!(pair = %pair.name, local = %pair.local.display(), remote = %pair.remote, "starting");
-        let handle = tokio::spawn(engine::run(env, rx));
+        let handle = if pair.files_on_demand {
+            tokio::spawn(crate::ondemand::run(env, rx))
+        } else {
+            tokio::spawn(engine::run(env, rx))
+        };
         out.insert(pair.name.clone(), Running { tx, handle });
     }
     out

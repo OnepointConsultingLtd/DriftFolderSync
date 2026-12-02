@@ -295,6 +295,23 @@ impl RemoteTree {
         }
     }
 
+    /// The mapped children of folder `id`: (local name, Drive ID, kind),
+    /// duplicate-name losers and unrepresented items excluded.
+    pub fn children(&self, id: &str) -> Vec<(String, String, Kind)> {
+        let mut out = vec![];
+        for k in self.children.get(id).into_iter().flatten() {
+            let Some(p) = self.id_path.get(k) else { continue };
+            if let Some((iid, kind)) = self.index.get(p) {
+                if iid == k {
+                    let name = p.rsplit('/').next().unwrap_or(p).to_string();
+                    out.push((name, k.clone(), *kind));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     pub fn paths(&self) -> impl Iterator<Item = &String> {
         self.index.keys()
     }

@@ -28,6 +28,7 @@ mod ipc;
 mod limiter;
 mod localfs;
 mod notify;
+mod ondemand;
 mod paths;
 mod reconcile;
 mod secrets;
@@ -181,6 +182,10 @@ enum FolderCmd {
         /// realtime, 1m, 5m, 30m, …
         #[arg(long, default_value = "realtime")]
         interval: String,
+        /// Files on demand: show the whole cloud folder, download files only
+        /// when opened (read-only for now; the local folder must be empty).
+        #[arg(long)]
+        on_demand: bool,
     },
     /// Stop syncing a folder (files are left untouched on both sides).
     Remove { name: String },
@@ -403,7 +408,7 @@ async fn account_cmd(a: AccountCmd) -> Result<()> {
 
 async fn folder_cmd(f: FolderCmd) -> Result<()> {
     match f {
-        FolderCmd::Add { name, account, local, remote, shared_drive, mode, interval } => {
+        FolderCmd::Add { name, account, local, remote, shared_drive, mode, interval, on_demand } => {
             let cfg = Config::load()?;
             if cfg.account(&account).is_none() {
                 bail!("no account named '{account}'");
@@ -419,6 +424,7 @@ async fn folder_cmd(f: FolderCmd) -> Result<()> {
             };
             config::parse_interval(&interval)?;
             p.sync_interval = interval;
+            p.files_on_demand = on_demand;
             config::append_table("sync", &p)?;
             println!("Added '{name}': {} ⇄ {}{}", local.display(), if p.shared_drive.is_empty() { "My Drive" } else { &p.shared_drive }, p.remote);
             if ipc::daemon_running().await {

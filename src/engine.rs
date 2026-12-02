@@ -109,7 +109,7 @@ pub async fn run(
     engine.main_loop(cmd_rx).await;
 }
 
-fn classify(e: &anyhow::Error, attempt: u32) -> (State, Duration) {
+pub(crate) fn classify(e: &anyhow::Error, attempt: u32) -> (State, Duration) {
     if e.downcast_ref::<AuthError>().is_some() {
         return (State::AuthRequired, Duration::from_secs(300));
     }

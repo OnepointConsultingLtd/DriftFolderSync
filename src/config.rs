@@ -223,6 +223,11 @@ pub struct SyncPair {
     /// Pause this folder.
     #[serde(default)]
     pub paused: bool,
+    /// Files on demand: the folder shows the whole cloud tree, but a file
+    /// is downloaded only when it is opened (a FUSE mount; read-only for
+    /// now). The local folder must be empty.
+    #[serde(default)]
+    pub files_on_demand: bool,
 }
 
 fn default_remote() -> String {
