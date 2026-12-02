@@ -536,6 +536,16 @@ async fn files_on_demand_read_only() {
         .count();
     assert_eq!(cached, 2, "each opened file is cached once; unopened ones are not downloaded");
 
+    // File managers read the state from an extended attribute; freeing
+    // space makes a file cloud-only again without touching the cloud.
+    let state = |p: PathBuf| crate::file_state(&p).unwrap_or_default();
+    assert_eq!(state(root.join("a.txt")), "local");
+    assert_eq!(state(root.join("secret.txt")), "cloud");
+    let (n, bytes) = crate::ondemand::free_up(&[root.join("sub")]).unwrap();
+    assert_eq!((n, bytes), (1, 3 << 20));
+    assert_eq!(state(root.join("sub/big.bin")), "cloud");
+    assert!(crate::ondemand::free_up(&[PathBuf::from("/elsewhere")]).is_err());
+
     // Writing is refused (read-only for now).
     run(root.clone(), |r| {
         let e = std::fs::write(r.join("new.txt"), "x").unwrap_err();

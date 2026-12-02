@@ -20,7 +20,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::{anyhow, bail, Context, Result};
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner, MountOption,
-    OpenAccMode, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen, Request, SessionACL,
+    OpenAccMode, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen, ReplyXattr, Request,
+    SessionACL,
 };
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -35,6 +36,9 @@ use crate::status::State;
 use crate::tree::{self, Mapping, RemoteTree};
 
 const TTL: Duration = Duration::from_secs(1);
+/// Extended attribute through which file managers read a file's state:
+/// "cloud" (not downloaded) or "local" (available on this computer).
+pub const STATE_XATTR: &str = "user.driftfoldersync.state";
 const ROOT_INO: u64 = 1;
 /// Thumbnailers may download images and PDFs up to this size.
 const THUMBNAIL_LIMIT: u64 = 10 * 1024 * 1024;
@@ -168,6 +172,18 @@ impl Shared {
         Ok(())
     }
 
+    /// Drop the cached copy of `f`; returns the bytes freed, if any.
+    fn evict(&self, f: &DriveFile) -> Option<u64> {
+        let lock = self.downloads.lock().unwrap().entry(f.id.clone()).or_default().clone();
+        let _g = lock.lock().unwrap();
+        let path = self.cache_file(&f.id);
+        let n = std::fs::metadata(&path).ok()?.len();
+        let _ = std::fs::remove_file(self.fp_file(&f.id));
+        std::fs::remove_file(&path).ok()?;
+        info!(pair = %self.name, "Freed up space: {} ({})", f.name, crate::util::human_bytes(n));
+        Some(n)
+    }
+
     fn link_contents(&self, f: &DriveFile) -> String {
         let url = f.web_view_link.clone().unwrap_or_else(|| format!("https://drive.google.com/open?id={}", f.id));
         localfs::link_file_contents(&url, &f.id, &self.email)
@@ -234,6 +250,62 @@ impl Shared {
         let (_, kind) = tree.path_of(&id).and_then(|p| tree.by_path(p)).ok_or(Errno::ENOENT)?;
         Ok(Some((f.clone(), kind)))
     }
+}
+
+// ------------------------------------------------------------------ registry
+
+/// The mounted on-demand folders, for requests that arrive over the
+/// control socket ("free up space").
+static MOUNTED: Mutex<Vec<(PathBuf, Arc<Shared>)>> = Mutex::new(Vec::new());
+
+fn register(local: PathBuf, s: Arc<Shared>) {
+    MOUNTED.lock().unwrap().push((local, s));
+}
+
+fn unregister(s: &Arc<Shared>) {
+    MOUNTED.lock().unwrap().retain(|(_, x)| !Arc::ptr_eq(x, s));
+}
+
+/// Remove the downloaded copies of `paths` (files, or folders recursively)
+/// from the cache, so they are cloud-only again. Returns (files, bytes).
+pub fn free_up(paths: &[PathBuf]) -> Result<(usize, u64)> {
+    let mounted = MOUNTED.lock().unwrap().clone();
+    let (mut files, mut bytes) = (0usize, 0u64);
+    for p in paths {
+        let Some((root, s)) = mounted.iter().find(|(root, _)| p.starts_with(root)) else {
+            bail!("{} is not in a files-on-demand folder", p.display());
+        };
+        let rel = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+        let ids: Vec<DriveFile> = {
+            let tree = s.tree.read().unwrap();
+            let mut v = vec![];
+            let mut add = |rel: &str| {
+                if let Some((f, Kind::File | Kind::Symlink)) = tree.by_path(rel) {
+                    v.push(f.clone());
+                }
+            };
+            if rel.is_empty() || matches!(tree.by_path(&rel), Some((_, Kind::Dir))) {
+                for r in tree.paths_under(&rel).cloned().collect::<Vec<_>>() {
+                    add(&r);
+                }
+                if rel.is_empty() {
+                    for r in tree.paths().cloned().collect::<Vec<_>>() {
+                        add(&r);
+                    }
+                }
+            } else {
+                add(&rel);
+            }
+            v
+        };
+        for f in ids {
+            if let Some(n) = s.evict(&f) {
+                files += 1;
+                bytes += n;
+            }
+        }
+    }
+    Ok((files, bytes))
 }
 
 // ------------------------------------------------------------------ FUSE
@@ -369,6 +441,47 @@ impl Filesystem for OnDemandFs {
             }
         }
         reply.data(&buf[..got]);
+    }
+
+    fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+        if name != STATE_XATTR {
+            return reply.error(Errno::NO_XATTR);
+        }
+        let s = &self.0;
+        let value: &[u8] = match s.item(ino) {
+            Ok(Some((f, Kind::File | Kind::Symlink))) => {
+                if s.cached(&f) {
+                    b"local"
+                } else {
+                    b"cloud"
+                }
+            }
+            Ok(Some((_, Kind::Link | Kind::Export))) => b"local",
+            Ok(_) => return reply.error(Errno::NO_XATTR), // folders
+            Err(e) => return reply.error(e),
+        };
+        if size == 0 {
+            reply.size(value.len() as u32)
+        } else if (size as usize) < value.len() {
+            reply.error(Errno::ERANGE)
+        } else {
+            reply.data(value)
+        }
+    }
+
+    fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
+        let list: &[u8] = match self.0.item(ino) {
+            Ok(Some((_, Kind::Dir))) | Ok(None) => b"",
+            Ok(Some(_)) => b"user.driftfoldersync.state\0",
+            Err(e) => return reply.error(e),
+        };
+        if size == 0 {
+            reply.size(list.len() as u32)
+        } else if (size as usize) < list.len() {
+            reply.error(Errno::ERANGE)
+        } else {
+            reply.data(list)
+        }
     }
 
     fn readlink(&self, req: &Request, ino: INodeNo, reply: ReplyData) {
@@ -605,6 +718,7 @@ pub async fn run(env: Env, mut cmd_rx: mpsc::UnboundedReceiver<Command>) {
         }
     }
     info!(pair = %name, "unmounting {}", env.cfg.local.display());
+    unregister(&shared);
     drop(session);
 }
 
@@ -667,6 +781,7 @@ async fn start(env: &Arc<Env>) -> Result<Started> {
         Ok(s.spawn()?)
     })
     .await??;
+    register(cfg.local.clone(), shared.clone());
     info!(pair = %name, "files on demand mounted at {}", cfg.local.display());
     Ok((shared, session, drive_id, token))
 }

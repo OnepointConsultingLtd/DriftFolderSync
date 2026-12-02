@@ -21,6 +21,8 @@ pub enum Request {
     SetInterval { pair: String, interval: String },
     Reload,
     Quit,
+    /// Files on demand: drop downloaded copies (absolute paths).
+    FreeUp { paths: Vec<String> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -30,6 +32,8 @@ pub struct Response {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<Vec<PairStatus>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 impl Response {

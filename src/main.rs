@@ -122,6 +122,19 @@ enum Cmd {
     /// Copy your accounts and folders to another computer.
     #[command(subcommand)]
     Setup(SetupCmd),
+    /// Files-on-demand folders: state of files, download, free up space.
+    #[command(subcommand)]
+    Files(FilesCmd),
+}
+
+#[derive(Subcommand)]
+enum FilesCmd {
+    /// Show whether each file is only in the cloud or also on this computer.
+    Status { paths: Vec<PathBuf> },
+    /// Download files (folders: everything inside) so they open instantly.
+    Download { paths: Vec<PathBuf> },
+    /// Remove the downloaded copies; the files stay in the cloud.
+    Free { paths: Vec<PathBuf> },
 }
 
 #[derive(Subcommand)]
@@ -349,6 +362,7 @@ async fn run(cmd: Cmd) -> Result<()> {
         }
         Cmd::Account(a) => account_cmd(a).await,
         Cmd::Folder(f) => folder_cmd(f).await,
+        Cmd::Files(cmd) => files_cmd(cmd).await,
         Cmd::Setup(SetupCmd::Export { file, no_folders }) => {
             let (a, f) = setup::export(&file, !no_folders)?;
             println!("Exported {a} account(s) and {f} folder(s) to {}.", file.display());
@@ -473,6 +487,94 @@ async fn folder_cmd(f: FolderCmd) -> Result<()> {
             }
             db::Db::open(&paths::data_dir().join("state.db"))?.clear_pair(&name)?;
             println!("Sync state for '{name}' cleared; it will be re-compared on next start.");
+            Ok(())
+        }
+    }
+}
+
+/// A file's files-on-demand state ("cloud" or "local"), if it has one.
+pub(crate) fn file_state(p: &std::path::Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    let name = std::ffi::CString::new(ondemand::STATE_XATTR).ok()?;
+    let mut buf = [0u8; 64];
+    let n = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+
+/// Every file below `paths` (folders are walked).
+fn files_below(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = vec![];
+    let mut stack: Vec<PathBuf> = paths.to_vec();
+    while let Some(p) = stack.pop() {
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.is_dir() => {
+                if let Ok(rd) = std::fs::read_dir(&p) {
+                    stack.extend(rd.flatten().map(|e| e.path()));
+                }
+            }
+            Ok(_) => out.push(p),
+            Err(e) => eprintln!("{}: {e}", p.display()),
+        }
+    }
+    out.sort();
+    out
+}
+
+async fn files_cmd(cmd: FilesCmd) -> Result<()> {
+    let abs = |ps: Vec<PathBuf>| -> Result<Vec<PathBuf>> {
+        let cwd = std::env::current_dir()?;
+        Ok(if ps.is_empty() { vec![cwd] } else { ps.into_iter().map(|p| if p.is_absolute() { p } else { cwd.join(p) }).collect() })
+    };
+    match cmd {
+        FilesCmd::Status { paths } => {
+            for p in files_below(&abs(paths)?) {
+                let st = file_state(&p).unwrap_or_else(|| "-".into());
+                println!("{st:<6} {}", p.display());
+            }
+            Ok(())
+        }
+        FilesCmd::Download { paths } => {
+            let todo: Vec<PathBuf> =
+                files_below(&abs(paths)?).into_iter().filter(|p| file_state(p).as_deref() == Some("cloud")).collect();
+            if todo.is_empty() {
+                println!("Everything is already on this computer.");
+                return Ok(());
+            }
+            let total = todo.len();
+            let queue = std::sync::Arc::new(std::sync::Mutex::new(todo));
+            let failed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    let q = queue.clone();
+                    let failed = failed.clone();
+                    std::thread::spawn(move || loop {
+                        let Some(p) = q.lock().unwrap().pop() else { break };
+                        // Reading through the mount downloads the file.
+                        let r = std::fs::File::open(&p).and_then(|mut f| std::io::copy(&mut f, &mut std::io::sink()));
+                        match r {
+                            Ok(_) => println!("downloaded {}", p.display()),
+                            Err(e) => {
+                                eprintln!("{}: {e}", p.display());
+                                failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for w in workers {
+                let _ = w.join();
+            }
+            let failed = failed.load(std::sync::atomic::Ordering::Relaxed);
+            if failed > 0 {
+                bail!("{failed} of {total} file(s) could not be downloaded");
+            }
+            Ok(())
+        }
+        FilesCmd::Free { paths } => {
+            let paths = abs(paths)?.into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
+            let r = ipc::request(&Request::FreeUp { paths }).await?;
+            println!("{}", r.message.unwrap_or_default());
             Ok(())
         }
     }

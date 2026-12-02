@@ -115,6 +115,17 @@ impl Controller {
                 self.quit.notify_one();
                 Ok(())
             }
+            Request::FreeUp { paths } => {
+                let paths: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
+                return match crate::ondemand::free_up(&paths) {
+                    Ok((n, bytes)) => Response {
+                        ok: true,
+                        message: Some(format!("Freed {} ({n} file(s)).", crate::util::human_bytes(bytes))),
+                        ..Default::default()
+                    },
+                    Err(e) => Response::err(format!("{e:#}")),
+                };
+            }
         };
         match r {
             Ok(()) => Response::ok(),
