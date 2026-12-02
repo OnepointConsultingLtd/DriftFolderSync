@@ -36,6 +36,9 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.3" date="2026-12-02">
+      <description><p>Now an AppImage for Ubuntu 26.04 and newer, replacing the Flatpak: self-install, daily update check and one-click updates, uninstall; settings and sync state are carried over from the Flatpak. Set-up export/import for other computers. Pausing now survives restarts.</p></description>
+    </release>
     <release version="0.1.2" date="2026-12-01">
       <description><p>Fixes: with symlinks skipped, rclone's .rclonelink files are no longer downloaded as plain files (stray copies from 0.1.1 are removed on start-up); "Open log file" and "Open folder" now work in the Flatpak.</p></description>
     </release>
