@@ -220,8 +220,9 @@ impl RemoteTree {
             let Some(kids) = self.children.get(&id) else { continue };
             let mut kids: Vec<&DriveFile> = kids.iter().filter_map(|k| self.items.get(k)).collect();
             // Deterministic winner for duplicate names: the one already
-            // synced at that path, else the lowest ID.
-            kids.sort_by(|a, b| a.id.cmp(&b.id));
+            // synced at that path, else the most recently modified (then
+            // the lowest ID), so a stale duplicate never hides a newer copy.
+            kids.sort_by(|a, b| b.mtime_ns().cmp(&a.mtime_ns()).then_with(|| a.id.cmp(&b.id)));
             // Pick one winner per local name first; only winners are
             // indexed and descended into, so two same-named cloud folders
             // are never merged into one local folder.
@@ -251,8 +252,8 @@ impl RemoteTree {
                             "duplicate name in cloud folder: '{}' (ids {} and {}); only one is synced",
                             rel, prev.id, f.id
                         );
-                        // Kids are sorted by ID, so the earlier one wins unless
-                        // the later one is the one we already sync.
+                        // Kids are sorted newest first, so the earlier one wins
+                        // unless the later one is the one we already sync.
                         if prefer.get(&rel) == Some(&f.id) {
                             taken.insert(rel, (f, kind));
                         }
@@ -370,6 +371,24 @@ mod tests {
         assert_eq!(t.by_path("A").unwrap().0.id, "a2");
         assert!(t.by_path("A/y").is_some());
         assert!(t.by_path("A/x").is_none(), "loser's children must not be merged in");
+    }
+
+    #[test]
+    fn newest_duplicate_wins_unless_already_synced() {
+        let mut t = RemoteTree::new("root".into(), M);
+        let mut old = file("a-old", "f.sh", "root", "text/plain");
+        old.modified_time = Some("2024-02-18T05:53:25.408Z".into());
+        let mut new = file("b-new", "f.sh", "root", "text/plain");
+        new.modified_time = Some("2025-02-07T14:14:14.873Z".into());
+        t.upsert(old);
+        t.upsert(new);
+        t.reindex(&HashMap::new());
+        assert_eq!(t.by_path("f.sh").unwrap().0.id, "b-new", "the lower ID must not win over a newer copy");
+        let mut prefer = HashMap::new();
+        prefer.insert("f.sh".to_string(), "a-old".to_string());
+        t.stale = true;
+        t.reindex(&prefer);
+        assert_eq!(t.by_path("f.sh").unwrap().0.id, "a-old", "the copy already synced keeps its place");
     }
 
     #[test]
