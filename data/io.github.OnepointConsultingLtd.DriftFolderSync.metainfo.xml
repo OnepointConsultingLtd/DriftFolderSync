@@ -36,6 +36,9 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.6" date="2026-12-02">
+      <description><p>Cloud and downloaded icons for files-on-demand folders in Dolphin, Files (Nautilus) and Nemo, with Download now / Free up space actions (Preferences → File managers). The Overview shows each folder's size in the cloud and on this computer. New commands: files status/download/free, integration.</p></description>
+    </release>
     <release version="0.1.5" date="2026-12-02">
       <description><p>Files on demand (preview, read-only): an empty folder added with --on-demand shows the whole cloud folder and downloads files only when opened. When the cloud has two files with the same name, the newest is now used. The driftfoldersync command is created however the AppImage was installed.</p></description>
     </release>
