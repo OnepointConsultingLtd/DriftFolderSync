@@ -27,6 +27,7 @@ Flatpak.
 - [Install](#install)
 - [OAuth set-up](#oauth-set-up)
 - [Quick start](#quick-start)
+- [Setting up another computer](#setting-up-another-computer)
 - [Sync frequency and batching](#sync-frequency-and-batching)
 - [How it stays light on the system](#how-it-stays-light-on-the-system)
 - [Safety](#safety)
@@ -192,6 +193,29 @@ You can also add folders from the tray: **Add a folder to sync → Using
 account '…'** opens a folder picker and mirrors the folder to
 `My Drive/<folder name>`.
 
+## Setting up another computer
+
+The OAuth client is not tied to one computer, so a second machine needs no
+Google Cloud steps:
+
+1. On the first computer, open **Accounts → Export set-up…** (or run
+   `driftfoldersync setup export setup.toml`). The file holds your accounts,
+   their OAuth client IDs and secrets, and your sync folders. It holds no
+   sign-in tokens.
+2. Copy it to the other computer privately (scp, USB stick; not e-mail).
+3. There, open **Accounts → Import set-up…** (or `driftfoldersync setup import
+   setup.toml`), then delete the file.
+4. Sign in to each account. Each computer signs in separately, and signing
+   out on one doesn't affect the other.
+5. Imported folders are added **paused**. Folders under your home folder are
+   mapped to the same place in the other computer's home folder, even if your
+   user name differs. Check the local paths and settings, then resume each
+   folder. The first sync compares what's already there with Drive and
+   downloads only what's missing.
+
+Accounts that are already set up there, and folders that are already
+synced, are left as they are, so importing twice does no harm.
+
 ## Sync frequency and batching
 
 Each folder has a `sync_interval`:
@@ -262,6 +286,7 @@ driftfoldersync interval <folder> <realtime|1m|5m|30m|…>
 driftfoldersync confirm-deletes <folder>
 driftfoldersync account add|login|logout|list
 driftfoldersync folder add|remove|list|reset
+driftfoldersync setup export|import <file>   copy accounts and folders to another computer
 driftfoldersync open <file.gdoc>             open a document link in the browser
 driftfoldersync autostart on|off
 driftfoldersync reload | quit | config-path

@@ -208,6 +208,21 @@ fn general_row(g: &config::General) -> GeneralCfg {
     }
 }
 
+/// The single file chosen in a file-chooser dialog; `None` if cancelled.
+fn picked_path(
+    r: Result<ashpd::desktop::file_chooser::SelectedFiles, ashpd::Error>,
+) -> Result<Option<std::path::PathBuf>> {
+    use ashpd::desktop::ResponseError;
+    let files = match r {
+        Ok(f) => f,
+        Err(ashpd::Error::Response(ResponseError::Cancelled)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let uri = files.uris().first().cloned().context("no file chosen")?;
+    let p = url::Url::parse(uri.as_str())?.to_file_path().map_err(|_| anyhow!("not a local file"))?;
+    Ok(Some(p))
+}
+
 fn file_url(path: &str) -> String {
     url::Url::from_directory_path(path)
         .or_else(|_| url::Url::from_file_path(path))
@@ -866,6 +881,67 @@ fn wire(app: &Rc<App>, ui: &MainWindow) {
                         app.toast("Sync state cleared; the folder will be re-compared.", false);
                     }
                     Err(e) => app.toast(format!("{e:#}"), true),
+                },
+            );
+        });
+    }
+    {
+        let a = app.clone();
+        ui.on_export_setup(move || {
+            a.run(
+                async {
+                    use ashpd::desktop::file_chooser::{FileFilter, SelectedFiles};
+                    let req = SelectedFiles::save_file()
+                        .title("Export DriftFolderSync set-up")
+                        .accept_label("Export")
+                        .current_name("driftfoldersync-setup.toml")
+                        .filter(FileFilter::new("DriftFolderSync set-up").glob("*.toml"))
+                        .modal(true)
+                        .send()
+                        .await?;
+                    let Some(path) = picked_path(req.response())? else { return Ok(None) };
+                    let (n_acct, n_fold) = crate::setup::export(&path, true)?;
+                    Ok::<_, anyhow::Error>(Some((path, n_acct, n_fold)))
+                },
+                |app, r| match r {
+                    Ok(Some((p, n_acct, n_fold))) => app.toast(
+                        format!(
+                            "Exported {n_acct} account(s) and {n_fold} folder(s) to {}. It contains your OAuth client \
+                             secrets: copy it privately and delete it once imported.",
+                            p.display()
+                        ),
+                        false,
+                    ),
+                    Ok(None) => {}
+                    Err(e) => app.toast(format!("Export failed: {e:#}"), true),
+                },
+            );
+        });
+    }
+    {
+        let a = app.clone();
+        ui.on_import_setup(move || {
+            a.run(
+                async {
+                    use ashpd::desktop::file_chooser::{FileFilter, SelectedFiles};
+                    let req = SelectedFiles::open_file()
+                        .title("Import DriftFolderSync set-up")
+                        .accept_label("Import")
+                        .filter(FileFilter::new("DriftFolderSync set-up").glob("*.toml"))
+                        .modal(true)
+                        .send()
+                        .await?;
+                    let Some(path) = picked_path(req.response())? else { return Ok(None) };
+                    Ok::<_, anyhow::Error>(Some(crate::setup::import(&path)?))
+                },
+                |app, r| match r {
+                    Ok(Some(sum)) => {
+                        app.toast(sum.message(), false);
+                        app.load_config();
+                        app.reload_daemon();
+                    }
+                    Ok(None) => {}
+                    Err(e) => app.toast(format!("Import failed: {e:#}"), true),
                 },
             );
         });

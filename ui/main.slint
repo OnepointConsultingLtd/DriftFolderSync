@@ -557,11 +557,19 @@ component AccountsPage inherits VerticalBox {
     callback remove(string);
     callback add(string, string, string, string);
     callback open-url(string);
+    callback export-setup();
+    callback import-setup();
 
     HorizontalLayout {
+        spacing: 6px;
         Heading { text: "Accounts"; }
         Rectangle { horizontal-stretch: 1; }
+        Button { text: "Import set-up…"; enabled: !busy; clicked => { root.import-setup(); } }
+        Button { text: "Export set-up…"; enabled: accounts.length > 0; clicked => { root.export-setup(); } }
         Button { text: "Add account…"; enabled: !adding; clicked => { adding = true; } }
+    }
+    Hint {
+        text: "Setting up another computer? Export your set-up here and import it there: no Google Cloud steps needed, just sign in to each account.";
     }
     if busy: HorizontalLayout {
         spacing: 8px;
@@ -894,6 +902,8 @@ export component MainWindow inherits Window {
     callback allow-deletes(string);
     callback sign-in(string);
     callback sign-out(string);
+    callback export-setup();
+    callback import-setup();
     callback remove-account(string);
     callback add-account(string, string, string, string);
     callback open-url(string);
@@ -981,6 +991,8 @@ export component MainWindow inherits Window {
                 remove(a) => { root.remove-account(a); }
                 add(n, e, i, s) => { root.add-account(n, e, i, s); }
                 open-url(u) => { root.open-url(u); }
+                export-setup => { root.export-setup(); }
+                import-setup => { root.import-setup(); }
             }
             if page == 3: PreferencesPage {
                 cfg <=> root.general;

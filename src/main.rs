@@ -30,6 +30,7 @@ mod notify;
 mod paths;
 mod reconcile;
 mod secrets;
+mod setup;
 mod status;
 mod tray;
 mod tree;
@@ -101,6 +102,23 @@ enum Cmd {
     Quit,
     /// Print the settings file path.
     ConfigPath,
+    /// Copy your accounts and folders to another computer.
+    #[command(subcommand)]
+    Setup(SetupCmd),
+}
+
+#[derive(Subcommand)]
+enum SetupCmd {
+    /// Write accounts (with OAuth client IDs and secrets, but no sign-in
+    /// tokens) and, unless --no-folders, sync folders to a file.
+    Export {
+        file: PathBuf,
+        #[arg(long)]
+        no_folders: bool,
+    },
+    /// Add the accounts and folders from a set-up file. New folders are
+    /// added paused; sign in to each new account afterwards.
+    Import { file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -280,6 +298,18 @@ async fn run(cmd: Cmd) -> Result<()> {
         }
         Cmd::Account(a) => account_cmd(a).await,
         Cmd::Folder(f) => folder_cmd(f).await,
+        Cmd::Setup(SetupCmd::Export { file, no_folders }) => {
+            let (a, f) = setup::export(&file, !no_folders)?;
+            println!("Exported {a} account(s) and {f} folder(s) to {}.", file.display());
+            println!("It contains your OAuth client secrets: keep it private and delete it once imported.");
+            Ok(())
+        }
+        Cmd::Setup(SetupCmd::Import { file }) => {
+            let sum = setup::import(&file)?;
+            println!("{}", sum.message());
+            let _ = ipc::request(&Request::Reload).await;
+            Ok(())
+        }
     }
 }
 
