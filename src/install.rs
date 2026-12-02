@@ -97,6 +97,31 @@ fn appimage_manager_present() -> bool {
         .any(|p| Path::new(p).exists())
 }
 
+/// Keep `~/.local/bin/driftfoldersync` pointing at the running AppImage,
+/// however it was installed (by us, AppImageLauncher, Gear Lever, …).
+/// Never replaces anything that isn't a link to a DriftFolderSync AppImage.
+pub fn ensure_command_link() {
+    if let Some(me) = paths::appimage() {
+        if link_command(&bin_link(), &me) {
+            info!("command-line link {} → {}", bin_link().display(), me.display());
+        }
+    }
+}
+
+/// Point `link` at `me` unless something else owns that name. True if changed.
+fn link_command(link: &Path, me: &Path) -> bool {
+    match std::fs::read_link(link) {
+        Ok(t) if t == me => return false,
+        Ok(t) if t.to_string_lossy().contains("DriftFolderSync") => {
+            let _ = std::fs::remove_file(link);
+        }
+        Ok(_) => return false,
+        Err(_) if link.symlink_metadata().is_ok() => return false,
+        Err(_) => {}
+    }
+    std::fs::create_dir_all(link.parent().unwrap()).is_ok() && std::os::unix::fs::symlink(me, link).is_ok()
+}
+
 pub fn decline() -> Result<()> {
     std::fs::create_dir_all(paths::config_dir())?;
     std::fs::write(declined_marker(), b"")?;
@@ -318,6 +343,25 @@ pub fn startup_migration() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_link_follows_the_appimage_but_respects_others() {
+        let d = tempfile::tempdir().unwrap();
+        let link = d.path().join("bin/driftfoldersync");
+        let v1 = d.path().join("DriftFolderSync-v0.1.3_abc.AppImage");
+        let v2 = d.path().join("DriftFolderSync-v0.1.4_def.AppImage");
+        assert!(link_command(&link, &v1));
+        assert_eq!(std::fs::read_link(&link).unwrap(), v1);
+        assert!(!link_command(&link, &v1), "already right");
+        assert!(link_command(&link, &v2), "an old DriftFolderSync link is updated");
+        assert_eq!(std::fs::read_link(&link).unwrap(), v2);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/something-else", &link).unwrap();
+        assert!(!link_command(&link, &v1), "someone else's link is left alone");
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, "#!/bin/sh\n").unwrap();
+        assert!(!link_command(&link, &v1), "a real file is left alone");
+    }
 
     #[test]
     fn exec_lines_point_at_the_appimage() {

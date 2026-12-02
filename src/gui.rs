@@ -1340,6 +1340,7 @@ fn startup_checks(app: &Rc<App>) {
             false,
         );
     }
+    install::ensure_command_link();
     let integration = install::integration();
     ui.set_is_appimage(integration != Integration::NotAppImage);
     if let Integration::Elsewhere { path, declined: false } = integration {

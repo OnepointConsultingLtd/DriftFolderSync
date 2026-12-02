@@ -245,6 +245,7 @@ async fn run(cmd: Cmd) -> Result<()> {
         Cmd::Gui => unreachable!(),
         Cmd::Daemon { no_tray } => {
             install::startup_migration()?;
+            install::ensure_command_link();
             daemon::run(no_tray).await
         }
         Cmd::Install => {
