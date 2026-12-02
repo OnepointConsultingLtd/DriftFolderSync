@@ -1,7 +1,10 @@
 # Files on demand: design
 
 Status: phase 1 implemented (read-only mount, on-demand download, cache,
-indexer/thumbnailer policy). Packaging has since moved to an AppImage, so the
+indexer/thumbnailer policy), and the file-manager integration (phases 5–6:
+Dolphin overlay plugin and service menu, Nautilus and Nemo extensions,
+installed into the home folder; the Dolphin plugin path is added to
+QT_PLUGIN_PATH by a Plasma login script). Packaging has since moved to an AppImage, so the
 Flatpak host helper below is no longer needed: the daemon mounts directly with
 `fusermount3` and reads `/proc` itself.
 

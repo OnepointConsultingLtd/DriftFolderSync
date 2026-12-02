@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# DriftFolderSync extension for __FM__: cloud/downloaded emblems on files in
+# files-on-demand folders, and "Download now" / "Free up space" actions.
+# Installed by DriftFolderSync (Preferences → File managers); do not edit,
+# it is overwritten on update.
+
+import os
+import subprocess
+
+import gi
+
+gi.require_version("__FM__", "__FM_VERSION__")
+from gi.repository import GLib, GObject, __FM__  # noqa: E402
+
+XATTR = "user.driftfoldersync.state"
+EMBLEMS = {"cloud": "driftfoldersync-cloud", "local": "driftfoldersync-local"}
+COMMAND = "__COMMAND__"
+
+
+def _mounts():
+    """Mount points of DriftFolderSync folders."""
+    out = []
+    try:
+        with open("/proc/self/mounts", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                fields = line.split(" ")
+                if len(fields) > 2 and fields[2] == "fuse.driftfoldersync":
+                    out.append(fields[1].replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\"))
+    except OSError:
+        pass
+    return out
+
+
+def _path(info):
+    if info.get_uri_scheme() != "file":
+        return None
+    loc = info.get_location()
+    return loc.get_path() if loc else None
+
+
+def _state(path):
+    try:
+        return os.getxattr(path, XATTR, follow_symlinks=False).decode()
+    except OSError:
+        return None
+
+
+def _inside(path, mounts):
+    return any(path.startswith(m + "/") for m in mounts)
+
+
+class DriftFolderSyncExtension(GObject.GObject, __FM__.InfoProvider, __FM__.MenuProvider):
+    def update_file_info(self, info):
+        path = _path(info)
+        if path and _inside(path, _mounts()):
+            emblem = EMBLEMS.get(_state(path))
+            if emblem:
+                info.add_emblem(emblem)
+        return __FM__.OperationResult.COMPLETE
+
+    def get_file_items(self, *args):
+        # Nautilus 43+: (files); Nautilus 3.x and Nemo: (window, files).
+        files = args[-1]
+        mounts = _mounts()
+        picked = [(f, p) for f in files for p in [_path(f)] if p and _inside(p, mounts)]
+        if not picked:
+            return []
+        states = {_state(p) for _, p in picked}
+        folders = any(f.is_directory() for f, _ in picked)
+        items = []
+        if folders or "cloud" in states:
+            item = __FM__.MenuItem(name="DriftFolderSync::download", label="Download now", icon="driftfoldersync-local")
+            item.connect("activate", self._run, "download", picked)
+            items.append(item)
+        if folders or "local" in states:
+            item = __FM__.MenuItem(name="DriftFolderSync::free", label="Free up space", icon="driftfoldersync-cloud")
+            item.connect("activate", self._run, "free", picked)
+            items.append(item)
+        return items
+
+    def _run(self, _item, action, picked):
+        proc = subprocess.Popen([COMMAND, "files", action] + [p for _, p in picked],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def done(_pid, _status):
+            for f, _ in picked:
+                f.invalidate_extension_info()
+
+        GLib.child_watch_add(GLib.PRIORITY_DEFAULT, proc.pid, done)

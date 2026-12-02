@@ -20,12 +20,13 @@ fi
 
 version="${1:-$(grep -m1 '^version = ' "$root/Cargo.toml" | cut -d'"' -f2)}"
 
-if [[ ! -x /usr/bin/qmake6 ]] || ! command -v cc > /dev/null; then
+if [[ ! -x /usr/bin/qmake6 ]] || ! command -v cc > /dev/null || ! command -v cmake > /dev/null; then
     echo "==> Installing build dependencies"
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
     apt-get install -y -qq --no-install-recommends ca-certificates curl build-essential pkg-config file \
-        libfontconfig-dev libxkbcommon-dev qt6-base-dev qt6-base-dev-tools > /dev/null
+        libfontconfig-dev libxkbcommon-dev qt6-base-dev qt6-base-dev-tools \
+        cmake extra-cmake-modules libkf6kio-dev > /dev/null
 fi
 if ! command -v cargo > /dev/null && [[ ! -x "$HOME/.cargo/bin/cargo" ]]; then
     echo "==> Installing Rust"
@@ -49,12 +50,19 @@ if ldd "$CARGO_TARGET_DIR/noqt/release/driftfoldersync" | grep -q libQt6; then
     exit 1
 fi
 
+echo "==> Building the Dolphin overlay-icon plugin"
+cmake -S packaging/integration/dolphin-overlay -B "$CARGO_TARGET_DIR/dolphin-overlay" -DCMAKE_BUILD_TYPE=Release > /dev/null
+cmake --build "$CARGO_TARGET_DIR/dolphin-overlay" > /dev/null
+overlay="$(find "$CARGO_TARGET_DIR/dolphin-overlay" -name driftfoldersync-overlay.so | head -1)"
+[[ -f "$overlay" ]] || { echo "error: the Dolphin plugin was not built" >&2; exit 1; }
+
 echo "==> Assembling the AppDir"
 appdir="$CARGO_TARGET_DIR/AppDir"
 rm -rf "$appdir"
 install -Dm755 "$here/AppRun" "$appdir/AppRun"
 install -Dm755 "$CARGO_TARGET_DIR/driftfoldersync-qt" "$appdir/usr/bin/driftfoldersync-qt"
 install -Dm755 "$CARGO_TARGET_DIR/noqt/release/driftfoldersync" "$appdir/usr/bin/driftfoldersync"
+install -Dm755 "$overlay" "$appdir/usr/lib/driftfoldersync/driftfoldersync-overlay.so"
 install -Dm644 "data/$app_id.desktop" "$appdir/usr/share/applications/$app_id.desktop"
 install -Dm644 "data/$app_id.desktop" "$appdir/$app_id.desktop"
 install -Dm644 "data/$app_id.metainfo.xml" "$appdir/usr/share/metainfo/$app_id.appdata.xml"

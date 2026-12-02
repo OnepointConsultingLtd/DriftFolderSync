@@ -646,7 +646,11 @@ component AccountsPage inherits VerticalBox {
 
 component PreferencesPage inherits VerticalBox {
     in-out property <GeneralCfg> cfg;
+    in property <string> fm-status;
+    in property <bool> fm-installed;
     callback save(GeneralCfg);
+    callback install-integration();
+    callback remove-integration();
     Heading { text: "Preferences"; }
     ScrollView {
         vertical-stretch: 1;
@@ -659,6 +663,22 @@ component PreferencesPage inherits VerticalBox {
                     Field { label: "Tray icon"; Switch { checked <=> cfg.tray; } }
                     Field { label: "Notifications"; hint: "Conflicts, sign-in problems, held-back deletions"; Switch { checked <=> cfg.notifications; } }
                     Field { label: "Check for updates"; hint: "Once a day, from the project's GitHub releases (AppImage only)"; Switch { checked <=> cfg.check-updates; } }
+                }
+            }
+            GroupBox {
+                title: "File managers";
+                VerticalLayout {
+                    spacing: 8px;
+                    Hint {
+                        text: "Shows which files in files-on-demand folders are only in the cloud (cloud icon) or on this computer (tick), and adds Download now / Free up space to the right-click menu.";
+                    }
+                    Text { text: fm-status; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button { text: fm-installed ? "Update" : "Set up"; clicked => { root.install-integration(); } }
+                        if fm-installed: Button { text: "Remove"; clicked => { root.remove-integration(); } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
                 }
             }
             GroupBox {
@@ -963,6 +983,10 @@ export component MainWindow inherits Window {
     callback uninstall-app();
     callback install-app();
     callback decline-install();
+    in property <string> fm-status;
+    in property <bool> fm-installed;
+    callback install-integration();
+    callback remove-integration();
     in property <bool> tree-open;
     in property <bool> tree-pick;
     in property <string> tree-title;
@@ -1074,7 +1098,11 @@ export component MainWindow inherits Window {
             }
             if page == 3: PreferencesPage {
                 cfg <=> root.general;
+                fm-status: fm-status;
+                fm-installed: fm-installed;
                 save(g) => { root.save-general(g); }
+                install-integration => { root.install-integration(); }
+                remove-integration => { root.remove-integration(); }
             }
             if page == 4: ActivityPage {
                 statuses: statuses;

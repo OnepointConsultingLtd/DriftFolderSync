@@ -123,6 +123,8 @@ impl Inodes {
 
 pub struct Shared {
     name: String,
+    /// The mount point (the sync folder).
+    local: PathBuf,
     tree: RwLock<RemoteTree>,
     inodes: Mutex<Inodes>,
     cache: PathBuf,
@@ -168,6 +170,7 @@ impl Shared {
         }
         std::fs::rename(&part, self.cache_file(&f.id))?;
         std::fs::write(self.fp_file(&f.id), tree::remote_fp(f, Kind::File))?;
+        self.announce(f);
         info!(pair = %self.name, "Downloaded on demand: {} ({}, {:.1}s)", f.name, crate::util::human_bytes(f.size_u64()), started.elapsed().as_secs_f32());
         Ok(())
     }
@@ -180,8 +183,17 @@ impl Shared {
         let n = std::fs::metadata(&path).ok()?.len();
         let _ = std::fs::remove_file(self.fp_file(&f.id));
         std::fs::remove_file(&path).ok()?;
+        self.announce(f);
         info!(pair = %self.name, "Freed up space: {} ({})", f.name, crate::util::human_bytes(n));
         Some(n)
+    }
+
+    /// Tell file managers that `f` changed state, so its icon updates.
+    /// FUSE folders get no inotify events; KDE listens for KDirNotify.
+    fn announce(&self, f: &DriveFile) {
+        let Some(rel) = self.tree.read().unwrap().path_of(&f.id).cloned() else { return };
+        let Ok(url) = url::Url::from_file_path(self.local.join(rel)) else { return };
+        self.rt.spawn(files_changed(vec![url.to_string()]));
     }
 
     fn link_contents(&self, f: &DriveFile) -> String {
@@ -249,6 +261,14 @@ impl Shared {
         let f = tree.get(&id).ok_or(Errno::ENOENT)?;
         let (_, kind) = tree.path_of(&id).and_then(|p| tree.by_path(p)).ok_or(Errno::ENOENT)?;
         Ok(Some((f.clone(), kind)))
+    }
+}
+
+async fn files_changed(urls: Vec<String>) {
+    static BUS: tokio::sync::OnceCell<Option<zbus::Connection>> = tokio::sync::OnceCell::const_new();
+    let conn = BUS.get_or_init(|| async { zbus::Connection::session().await.ok() }).await;
+    if let Some(c) = conn {
+        let _ = c.emit_signal(None::<&str>, "/", "org.kde.KDirNotify", "FilesChanged", &(urls,)).await;
     }
 }
 
@@ -752,6 +772,7 @@ async fn start(env: &Arc<Env>) -> Result<Started> {
 
     let shared = Arc::new(Shared {
         name: name.clone(),
+        local: cfg.local.clone(),
         tree: RwLock::new(tree),
         inodes: Mutex::new(Inodes::new(&root)),
         cache: cache_dir(&name),

@@ -66,7 +66,8 @@ Compared with Drive for desktop (Windows/macOS):
 | Resumable uploads of large files, MD5 verification | ✅ |
 | Renames and moves without re-uploading | ✅ detected by inode locally and by file ID remotely |
 | Symbolic links | ✅ optional, compatible with `rclone --links` (`.rclonelink`); when off, `.rclonelink` files in the cloud are left alone |
-| Streaming (files on demand) | 🚧 read-only preview: `driftfoldersync folder add … --on-demand` mounts an **empty** folder showing the whole cloud tree and downloads files when opened. Writing, offline pinning and the file-manager integration are in progress ([design](docs/design/files-on-demand.md)) |
+| Streaming (files on demand) | 🚧 read-only preview: `driftfoldersync folder add … --on-demand` mounts an **empty** folder showing the whole cloud tree and downloads files when opened. Editing and offline pinning are in progress ([design](docs/design/files-on-demand.md)) |
+| File-manager status icons | ✅ for files-on-demand folders: a cloud on cloud-only files, a tick on downloaded ones, and **Download now** / **Free up space** in the right-click menu. Dolphin, Files (Nautilus) and Nemo; set up in **Preferences → File managers** |
 | Google Photos backup | ❌ not implemented |
 
 ## Install
@@ -225,6 +226,21 @@ Google Cloud steps:
 Accounts that are already set up there, and folders that are already
 synced, are left as they are, so importing twice does no harm.
 
+## Files on demand and your file manager
+
+A folder added with `--on-demand` shows everything in its cloud folder but
+downloads a file only when an app opens it. **Preferences → File managers →
+Set up** adds status icons and right-click actions:
+
+| File manager | Icons | Right-click | Notes |
+|---|---|---|---|
+| Dolphin (KDE) | ✅ | ✅ (DriftFolderSync submenu) | Icons appear after you log out and back in once (the plugin lives in `~/.local/lib/qt6/plugins`, and Plasma is told about it at login) |
+| Files (Nautilus) | ✅ | ✅ | Needs the `python3-nautilus` package; restart it with `nautilus -q` |
+| Nemo | ✅ | ✅ | Needs the `nemo-python` package; restart it with `nemo -q` |
+
+Everything is installed into your home folder; nothing needs `sudo`.
+From a terminal: `driftfoldersync integration install`.
+
 ## Sync frequency and batching
 
 Each folder has a `sync_interval`:
@@ -299,6 +315,8 @@ driftfoldersync open <file.gdoc>             open a document link in the browser
 driftfoldersync autostart on|off
 driftfoldersync reload | quit | config-path
 driftfoldersync install | uninstall [--purge] | update [--check]
+driftfoldersync files status|download|free <files…>   files-on-demand folders
+driftfoldersync integration [status|install|remove]  file-manager icons and actions
 ```
 
 Logs: `~/.local/share/driftfoldersync/driftfoldersync.log`.

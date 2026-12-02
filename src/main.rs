@@ -24,6 +24,7 @@ mod drive;
 mod engine;
 mod gui;
 mod install;
+mod integration;
 mod ipc;
 mod limiter;
 mod localfs;
@@ -125,6 +126,11 @@ enum Cmd {
     /// Files-on-demand folders: state of files, download, free up space.
     #[command(subcommand)]
     Files(FilesCmd),
+    /// Cloud/downloaded icons and actions in Dolphin, Nautilus and Nemo.
+    Integration {
+        #[arg(value_parser = ["status", "install", "remove"], default_value = "status")]
+        action: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -259,6 +265,7 @@ async fn run(cmd: Cmd) -> Result<()> {
         Cmd::Daemon { no_tray } => {
             install::startup_migration()?;
             install::ensure_command_link();
+            integration::refresh_if_installed();
             daemon::run(no_tray).await
         }
         Cmd::Install => {
@@ -362,7 +369,33 @@ async fn run(cmd: Cmd) -> Result<()> {
         }
         Cmd::Account(a) => account_cmd(a).await,
         Cmd::Folder(f) => folder_cmd(f).await,
-        Cmd::Files(cmd) => files_cmd(cmd).await,
+        Cmd::Files(cmd) => {
+            // Run from a file-manager menu there is no terminal: report by notification.
+            use std::io::IsTerminal;
+            let quiet = !std::io::stdout().is_terminal();
+            let r = files_cmd(cmd).await;
+            if quiet {
+                let n = notify::Notifier::new(true);
+                match &r {
+                    Ok(Some(msg)) => n.send("DriftFolderSync", msg),
+                    Err(e) => n.send("DriftFolderSync", &format!("{e:#}")),
+                    Ok(None) => {}
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            r.map(|_| ())
+        }
+        Cmd::Integration { action } => {
+            match action.as_str() {
+                "install" => integration::install()?,
+                "remove" => integration::remove()?,
+                _ => {}
+            }
+            for line in integration::status() {
+                println!("{line}");
+            }
+            Ok(())
+        }
         Cmd::Setup(SetupCmd::Export { file, no_folders }) => {
             let (a, f) = setup::export(&file, !no_folders)?;
             println!("Exported {a} account(s) and {f} folder(s) to {}.", file.display());
@@ -521,10 +554,12 @@ fn files_below(paths: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-async fn files_cmd(cmd: FilesCmd) -> Result<()> {
+async fn files_cmd(cmd: FilesCmd) -> Result<Option<String>> {
     let abs = |ps: Vec<PathBuf>| -> Result<Vec<PathBuf>> {
         let cwd = std::env::current_dir()?;
-        Ok(if ps.is_empty() { vec![cwd] } else { ps.into_iter().map(|p| if p.is_absolute() { p } else { cwd.join(p) }).collect() })
+        let ps = if ps.is_empty() { vec![cwd.clone()] } else { ps };
+        // Absolute, without "." components (paths are matched against mount points).
+        Ok(ps.into_iter().map(|p| if p.is_absolute() { p } else { cwd.join(p) }).map(|p| p.components().collect()).collect())
     };
     match cmd {
         FilesCmd::Status { paths } => {
@@ -532,14 +567,14 @@ async fn files_cmd(cmd: FilesCmd) -> Result<()> {
                 let st = file_state(&p).unwrap_or_else(|| "-".into());
                 println!("{st:<6} {}", p.display());
             }
-            Ok(())
+            Ok(None)
         }
         FilesCmd::Download { paths } => {
             let todo: Vec<PathBuf> =
                 files_below(&abs(paths)?).into_iter().filter(|p| file_state(p).as_deref() == Some("cloud")).collect();
             if todo.is_empty() {
                 println!("Everything is already on this computer.");
-                return Ok(());
+                return Ok(Some("Everything selected is already on this computer.".into()));
             }
             let total = todo.len();
             let queue = std::sync::Arc::new(std::sync::Mutex::new(todo));
@@ -569,13 +604,14 @@ async fn files_cmd(cmd: FilesCmd) -> Result<()> {
             if failed > 0 {
                 bail!("{failed} of {total} file(s) could not be downloaded");
             }
-            Ok(())
+            Ok(Some(format!("Downloaded {total} file(s); they are now available offline.")))
         }
         FilesCmd::Free { paths } => {
             let paths = abs(paths)?.into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
             let r = ipc::request(&Request::FreeUp { paths }).await?;
-            println!("{}", r.message.unwrap_or_default());
-            Ok(())
+            let msg = r.message.unwrap_or_default();
+            println!("{msg}");
+            Ok(Some(msg))
         }
     }
 }

@@ -1,0 +1,7 @@
+{
+    "KPlugin": {
+        "Name": "DriftFolderSync",
+        "Description": "Shows which files in DriftFolderSync folders are only in the cloud",
+        "License": "GPL-3.0-or-later"
+    }
+}

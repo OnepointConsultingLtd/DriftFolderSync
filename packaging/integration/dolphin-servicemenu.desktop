@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Service
+MimeType=all/all;
+X-KDE-Protocols=file
+X-KDE-Submenu=DriftFolderSync
+Icon=io.github.OnepointConsultingLtd.DriftFolderSync
+Actions=download;free;
+
+[Desktop Action download]
+Name=Download now
+Icon=driftfoldersync-local
+Exec=__COMMAND__ files download %F
+
+[Desktop Action free]
+Name=Free up space
+Icon=driftfoldersync-cloud
+Exec=__COMMAND__ files free %F

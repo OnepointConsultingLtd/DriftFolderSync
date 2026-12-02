@@ -1141,6 +1141,28 @@ fn wire(app: &Rc<App>, ui: &MainWindow) {
         });
     }
 
+    // ---- file-manager integration
+    {
+        let a = app.clone();
+        ui.on_install_integration(move || {
+            match crate::integration::install() {
+                Ok(()) => a.toast("File-manager integration set up.", false),
+                Err(e) => a.toast(format!("Could not set up the integration: {e:#}"), true),
+            }
+            show_integration(&a.ui());
+        });
+    }
+    {
+        let a = app.clone();
+        ui.on_remove_integration(move || {
+            match crate::integration::remove() {
+                Ok(()) => a.toast("File-manager integration removed.", false),
+                Err(e) => a.toast(format!("{e:#}"), true),
+            }
+            show_integration(&a.ui());
+        });
+    }
+
     // ---- AppImage: install, updates, uninstall
     {
         let a = app.clone();
@@ -1319,6 +1341,11 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
+fn show_integration(ui: &MainWindow) {
+    ui.set_fm_installed(crate::integration::installed());
+    ui.set_fm_status(ss(crate::integration::status().join("\n")));
+}
+
 /// Flatpak migration, the AppImage install offer and the daily update check.
 fn startup_checks(app: &Rc<App>) {
     use crate::install::{self, Integration, Migration};
@@ -1341,6 +1368,8 @@ fn startup_checks(app: &Rc<App>) {
         );
     }
     install::ensure_command_link();
+    crate::integration::refresh_if_installed();
+    show_integration(&ui);
     let integration = install::integration();
     ui.set_is_appimage(integration != Integration::NotAppImage);
     if let Integration::Elsewhere { path, declined: false } = integration {
