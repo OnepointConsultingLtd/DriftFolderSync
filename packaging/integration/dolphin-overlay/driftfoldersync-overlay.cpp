@@ -8,6 +8,7 @@
 
 #include <KOverlayIconPlugin>
 
+#include <QDBusConnection>
 #include <QDateTime>
 #include <QFile>
 #include <QStringList>
@@ -21,6 +22,20 @@ class DriftFolderSyncOverlay : public KOverlayIconPlugin
     Q_OBJECT
 
 public:
+    explicit DriftFolderSyncOverlay(QObject *parent = nullptr)
+        : KOverlayIconPlugin(parent)
+    {
+        // The DriftFolderSync service announces downloads and freed files
+        // with KDirNotify. Dolphin itself ignores those (size and date are
+        // unchanged), so tell it that the overlay changed.
+        QDBusConnection::sessionBus().connect(QString(),
+                                              QStringLiteral("/"),
+                                              QStringLiteral("org.kde.KDirNotify"),
+                                              QStringLiteral("FilesChanged"),
+                                              this,
+                                              SLOT(filesChanged(QStringList)));
+    }
+
     QStringList getOverlays(const QUrl &url) override
     {
         if (!url.isLocalFile()) {
@@ -43,6 +58,17 @@ public:
             return {QStringLiteral("driftfoldersync-local")};
         }
         return {};
+    }
+
+private Q_SLOTS:
+    void filesChanged(const QStringList &urls)
+    {
+        for (const QString &u : urls) {
+            const QUrl url(u);
+            if (url.isLocalFile() && insideMount(url.toLocalFile())) {
+                Q_EMIT overlaysChanged(url, getOverlays(url));
+            }
+        }
     }
 
 private:

@@ -516,13 +516,38 @@ async fn files_on_demand_read_only() {
     .unwrap();
 
     // Indexers get nothing that isn't downloaded already.
+    // Stand-ins named like real programs: a script's name becomes its
+    // process name, and bash reads the file itself (`read -N`).
     let bin_dir = tempfile::tempdir().unwrap();
-    let indexer = bin_dir.path().join("baloo_file");
-    std::fs::copy("/bin/cat", &indexer).unwrap();
-    let out = std::process::Command::new(&indexer).arg(root.join("secret.txt")).output().unwrap();
+    let fake_program = |name: &str| {
+        use std::os::unix::fs::PermissionsExt;
+        let p = bin_dir.path().join(name);
+        std::fs::write(&p, "#!/bin/bash\nIFS= LC_ALL=C read -r -d '' -N \"$1\" x < \"$2\" || exit 3\nprintf %s \"$x\"\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    let indexer = fake_program("baloo_file");
+    let out = std::process::Command::new(&indexer).arg("10").arg(root.join("secret.txt")).output().unwrap();
     assert!(!out.status.success(), "an indexer must not trigger a download");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Permission denied"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(crate::file_state(&root.join("secret.txt")).as_deref(), Some("cloud"));
 
-    // Opening downloads; the content is then cached.
+    // A file manager peeking at a file (to tell its type) reads just the
+    // start, which is fetched on its own: the file stays cloud-only.
+    let fm = fake_program("dolphin");
+    let out = std::process::Command::new(&fm).arg("100").arg(root.join("sub/big.bin")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.stdout, vec![7u8; 100]);
+    assert_eq!(crate::file_state(&root.join("sub/big.bin")).as_deref(), Some("cloud"), "peeking must not download");
+
+    // The listing is saved, so the next start needs no full listing.
+    {
+        let db = Db::open(&crate::paths::data_dir().join(format!("{}.db", h.name))).unwrap();
+        assert!(db.load_remote(&h.name).unwrap().len() >= 4);
+        assert!(db.get_kv(&h.name, "listing_root").unwrap().is_some());
+    }
+
+    // Opening and reading downloads; the content is then cached.
     run(root.clone(), |r| {
         use std::os::unix::fs::MetadataExt;
         assert_eq!(std::fs::read(r.join("a.txt")).unwrap(), b"hello");

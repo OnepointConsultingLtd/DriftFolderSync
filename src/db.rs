@@ -196,6 +196,13 @@ impl Db {
         Ok(())
     }
 
+    /// Forget a pair's saved cloud listing.
+    pub fn clear_remote(&self, pair: &str) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute("DELETE FROM remote WHERE pair = ?1", params![pair])?;
+        Ok(())
+    }
+
     /// Forget everything about a pair (used when a pair is removed or reset).
     pub fn clear_pair(&self, pair: &str) -> Result<()> {
         let c = self.conn.lock().unwrap();

@@ -387,13 +387,19 @@ async fn run(cmd: Cmd) -> Result<()> {
         }
         Cmd::Integration { action } => {
             match action.as_str() {
-                "install" => integration::install()?,
-                "remove" => integration::remove()?,
+                "install" => {
+                    for d in integration::install()? {
+                        println!("  {d}");
+                    }
+                    println!();
+                }
+                "remove" => {
+                    integration::remove()?;
+                    println!("Removed.\n");
+                }
                 _ => {}
             }
-            for line in integration::status() {
-                println!("{line}");
-            }
+            println!("{}", integration::status_text());
             Ok(())
         }
         Cmd::Setup(SetupCmd::Export { file, no_folders }) => {

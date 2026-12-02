@@ -1163,21 +1163,38 @@ fn wire(app: &Rc<App>, ui: &MainWindow) {
     {
         let a = app.clone();
         ui.on_install_integration(move || {
+            let ui = a.ui();
+            let was = crate::integration::installed();
             match crate::integration::install() {
-                Ok(()) => a.toast("File-manager integration set up.", false),
-                Err(e) => a.toast(format!("Could not set up the integration: {e:#}"), true),
+                Ok(done) => {
+                    let head = if was { "Updated." } else { "Set up." };
+                    ui.set_fm_result(ss(format!("✔ {head} Installed:\n• {}", done.join("\n• "))));
+                    ui.set_fm_result_error(false);
+                    a.toast(format!("File-manager integration: {}", head.to_lowercase().trim_end_matches('.')), false);
+                }
+                Err(e) => {
+                    ui.set_fm_result(ss(format!("✖ Setting up failed: {e:#}")));
+                    ui.set_fm_result_error(true);
+                }
             }
-            show_integration(&a.ui());
+            show_integration(&ui);
         });
     }
     {
         let a = app.clone();
         ui.on_remove_integration(move || {
+            let ui = a.ui();
             match crate::integration::remove() {
-                Ok(()) => a.toast("File-manager integration removed.", false),
-                Err(e) => a.toast(format!("{e:#}"), true),
+                Ok(()) => {
+                    ui.set_fm_result(ss("✔ Removed. Dolphin keeps showing icons until you log out; Files and Nemo after a restart."));
+                    ui.set_fm_result_error(false);
+                }
+                Err(e) => {
+                    ui.set_fm_result(ss(format!("✖ Removing failed: {e:#}")));
+                    ui.set_fm_result_error(true);
+                }
             }
-            show_integration(&a.ui());
+            show_integration(&ui);
         });
     }
 
@@ -1360,8 +1377,20 @@ fn strip_ansi(s: &str) -> String {
 }
 
 fn show_integration(ui: &MainWindow) {
+    use crate::integration::Level;
     ui.set_fm_installed(crate::integration::installed());
-    ui.set_fm_status(ss(crate::integration::status().join("\n")));
+    let lines: Vec<FmLine> = crate::integration::status()
+        .into_iter()
+        .map(|l| FmLine {
+            kind: match l.level {
+                Level::Ready => 0,
+                Level::ActionNeeded => 3,
+                Level::Off => 2,
+            },
+            text: ss(l.text),
+        })
+        .collect();
+    ui.set_fm_lines(model(lines));
 }
 
 /// Flatpak migration, the AppImage install offer and the daily update check.

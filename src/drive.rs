@@ -656,6 +656,23 @@ impl DriveClient {
         Ok(())
     }
 
+    /// The first `len` bytes of a file's content (or all of it, if shorter).
+    pub async fn download_head(&self, f: &DriveFile, len: u64, acknowledge_abuse: bool) -> Result<Vec<u8>> {
+        let id = f.id.clone();
+        let ack = if acknowledge_abuse { "true" } else { "false" };
+        let range = format!("bytes=0-{}", len.saturating_sub(1));
+        let resp = self
+            .execute(|c| {
+                c.get(format!("{}/files/{id}", api()))
+                    .query(&[("alt", "media"), ("supportsAllDrives", "true"), ("acknowledgeAbuse", ack)])
+                    .header("Range", range.clone())
+            })
+            .await?;
+        let mut body = resp.bytes().await?.to_vec();
+        body.truncate(len as usize);
+        Ok(body)
+    }
+
     pub async fn export(&self, id: &str, mime: &str, dest: &Path, progress: Progress<'_>) -> Result<()> {
         let resp = self
             .execute(|c| {

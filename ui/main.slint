@@ -26,6 +26,12 @@ export struct FolderStatus {
     errors: [string],
 }
 
+export struct FmLine {
+    // 0 ready, 3 action needed, 2 not set up (StatusDot colours)
+    kind: int,
+    text: string,
+}
+
 export struct FolderConfig {
     is-new: bool,
     name: string,
@@ -656,8 +662,10 @@ component AccountsPage inherits VerticalBox {
 
 component PreferencesPage inherits VerticalBox {
     in-out property <GeneralCfg> cfg;
-    in property <string> fm-status;
+    in property <[FmLine]> fm-lines;
     in property <bool> fm-installed;
+    in property <string> fm-result;
+    in property <bool> fm-result-error;
     callback save(GeneralCfg);
     callback install-integration();
     callback remove-integration();
@@ -682,7 +690,18 @@ component PreferencesPage inherits VerticalBox {
                     Hint {
                         text: "Shows which files in files-on-demand folders are only in the cloud (cloud icon) or on this computer (tick), and adds Download now / Free up space to the right-click menu.";
                     }
-                    Text { text: fm-status; wrap: word-wrap; }
+                    for l in fm-lines: HorizontalLayout {
+                        spacing: 8px;
+                        StatusDot { kind: l.kind; y: 4px; }
+                        Text { text: l.text; wrap: word-wrap; horizontal-stretch: 1; }
+                    }
+                    if fm-result != "": Rectangle {
+                        border-radius: 6px;
+                        background: (fm-result-error ? Theme.bad : Theme.ok).with-alpha(0.12);
+                        HorizontalBox {
+                            Text { text: fm-result; wrap: word-wrap; horizontal-stretch: 1; }
+                        }
+                    }
                     HorizontalLayout {
                         spacing: 8px;
                         Button { text: fm-installed ? "Update" : "Set up"; clicked => { root.install-integration(); } }
@@ -993,8 +1012,10 @@ export component MainWindow inherits Window {
     callback uninstall-app();
     callback install-app();
     callback decline-install();
-    in property <string> fm-status;
+    in property <[FmLine]> fm-lines;
     in property <bool> fm-installed;
+    in property <string> fm-result;
+    in property <bool> fm-result-error;
     callback install-integration();
     callback remove-integration();
     in property <bool> tree-open;
@@ -1108,8 +1129,10 @@ export component MainWindow inherits Window {
             }
             if page == 3: PreferencesPage {
                 cfg <=> root.general;
-                fm-status: fm-status;
+                fm-lines: fm-lines;
                 fm-installed: fm-installed;
+                fm-result: fm-result;
+                fm-result-error: fm-result-error;
                 save(g) => { root.save-general(g); }
                 install-integration => { root.install-integration(); }
                 remove-integration => { root.remove-integration(); }

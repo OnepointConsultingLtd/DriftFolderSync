@@ -11,7 +11,7 @@ import subprocess
 import gi
 
 gi.require_version("__FM__", "__FM_VERSION__")
-from gi.repository import GLib, GObject, __FM__  # noqa: E402
+from gi.repository import Gio, GLib, GObject, __FM__  # noqa: E402
 
 XATTR = "user.driftfoldersync.state"
 EMBLEMS = {"cloud": "driftfoldersync-cloud", "local": "driftfoldersync-local"}
@@ -51,6 +51,27 @@ def _inside(path, mounts):
 
 
 class DriftFolderSyncExtension(GObject.GObject, __FM__.InfoProvider, __FM__.MenuProvider):
+    def __init__(self):
+        super().__init__()
+        # The DriftFolderSync service announces downloads and freed files on
+        # D-Bus (KDirNotify.FilesChanged); refresh those files' emblems.
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            bus.signal_subscribe(None, "org.kde.KDirNotify", "FilesChanged", "/", None,
+                                 Gio.DBusSignalFlags.NONE, self._files_changed)
+        except Exception:  # noqa: BLE001 - no session bus: emblems refresh on reload
+            pass
+
+    def _files_changed(self, _conn, _sender, _path, _iface, _signal, params):
+        mounts = _mounts()
+        for uri in params.unpack()[0]:
+            path = Gio.File.new_for_uri(uri).get_path()
+            if path and _inside(path, mounts):
+                try:
+                    __FM__.FileInfo.create_for_uri(uri).invalidate_extension_info()
+                except Exception:  # noqa: BLE001
+                    pass
+
     def update_file_info(self, info):
         path = _path(info)
         if path and _inside(path, _mounts()):

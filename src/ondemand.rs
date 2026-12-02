@@ -20,8 +20,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::{anyhow, bail, Context, Result};
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner, MountOption,
-    OpenAccMode, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen, ReplyXattr, Request,
-    SessionACL,
+    OpenAccMode, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatx,
+    ReplyXattr, Request, SessionACL, StatxMask, IoctlFlags, ReplyIoctl,
 };
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -50,7 +50,17 @@ enum Caller {
     Normal,
     Indexer,
     Thumbnailer,
+    /// A file manager peeking at a file (to tell its type, for example).
+    FileManager,
 }
+
+/// File managers read the start of files to tell their type. That must not
+/// download them; only the first `HEAD` bytes are fetched, kept in memory.
+const FILE_MANAGERS: &[&str] = &[
+    "dolphin", "nautilus", "nemo", "thunar", "caja", "pcmanfm", "pcmanfm-qt", "konqueror", "krusader",
+    "plasmashell", "kioworker", "krunner", "xdg-desktop-por",
+];
+const HEAD: u64 = 256 * 1024;
 
 /// Processes that crawl every file. `/proc/<pid>/comm` is cut to 15 bytes.
 const INDEXERS: &[&str] = &[
@@ -80,12 +90,19 @@ fn classify_caller(pid: u32) -> Caller {
     if comm.contains("thumb") || cmdline.contains("thumbnail") {
         return Caller::Thumbnailer;
     }
+    if FILE_MANAGERS.contains(&comm) {
+        return Caller::FileManager;
+    }
     Caller::Normal
+}
+
+fn process_name(pid: u32) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|s| s.trim().to_string()).unwrap_or_else(|_| format!("pid {pid}"))
 }
 
 fn may_download(caller: Caller, f: &DriveFile) -> bool {
     match caller {
-        Caller::Normal => true,
+        Caller::Normal | Caller::FileManager => true,
         Caller::Indexer => false,
         Caller::Thumbnailer => {
             f.size_u64() <= THUMBNAIL_LIMIT
@@ -134,6 +151,8 @@ pub struct Shared {
     acknowledge_abuse: bool,
     /// One lock per file being downloaded, so concurrent opens share it.
     downloads: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// First bytes of cloud-only files, for file managers: id → (fingerprint, bytes).
+    heads: Mutex<HashMap<String, (String, Arc<Vec<u8>>)>>,
     uid: u32,
     gid: u32,
 }
@@ -153,8 +172,25 @@ impl Shared {
             && self.cache_file(&f.id).exists()
     }
 
+    /// The first `HEAD` bytes of `f`, without downloading the whole file.
+    fn head(&self, f: &DriveFile) -> Result<Arc<Vec<u8>>> {
+        let fp = tree::remote_fp(f, Kind::File);
+        if let Some((hfp, bytes)) = self.heads.lock().unwrap().get(&f.id) {
+            if *hfp == fp {
+                return Ok(bytes.clone());
+            }
+        }
+        let bytes = Arc::new(self.rt.block_on(self.drive.download_head(f, HEAD, self.acknowledge_abuse))?);
+        let mut heads = self.heads.lock().unwrap();
+        if heads.len() >= 512 {
+            heads.clear(); // simple bound; heads are cheap to fetch again
+        }
+        heads.insert(f.id.clone(), (fp, bytes.clone()));
+        Ok(bytes)
+    }
+
     /// Download `f` into the cache unless it is already there.
-    fn fetch(&self, f: &DriveFile) -> Result<()> {
+    fn fetch(&self, f: &DriveFile, why: &str) -> Result<()> {
         let lock = self.downloads.lock().unwrap().entry(f.id.clone()).or_default().clone();
         let _g = lock.lock().unwrap();
         if self.cached(f) {
@@ -171,7 +207,13 @@ impl Shared {
         std::fs::rename(&part, self.cache_file(&f.id))?;
         std::fs::write(self.fp_file(&f.id), tree::remote_fp(f, Kind::File))?;
         self.announce(f);
-        info!(pair = %self.name, "Downloaded on demand: {} ({}, {:.1}s)", f.name, crate::util::human_bytes(f.size_u64()), started.elapsed().as_secs_f32());
+        info!(
+            pair = %self.name,
+            "Downloaded on demand: {} ({}, {:.1}s, for {why})",
+            f.name,
+            crate::util::human_bytes(f.size_u64()),
+            started.elapsed().as_secs_f32()
+        );
         Ok(())
     }
 
@@ -409,15 +451,13 @@ impl Filesystem for OnDemandFs {
             Kind::Link | Kind::Export => return reply.opened(FileHandle(0), FopenFlags::empty()),
             _ => {}
         }
+        // Nothing is downloaded on open: what is needed depends on what the
+        // caller reads (a file manager peeking at the type reads a little).
         if !s.cached(&f) {
             let caller = classify_caller(req.pid());
             if !may_download(caller, &f) {
                 debug!(pair = %s.name, "not downloading '{}' for {caller:?} (pid {})", f.name, req.pid());
                 return reply.error(Errno::EACCES);
-            }
-            if let Err(e) = s.fetch(&f) {
-                warn!(pair = %s.name, "could not download '{}': {e:#}", f.name);
-                return reply.error(Errno::EIO);
             }
         }
         reply.opened(FileHandle(0), FopenFlags::empty());
@@ -426,7 +466,7 @@ impl Filesystem for OnDemandFs {
     #[allow(clippy::too_many_arguments)]
     fn read(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         _fh: FileHandle,
         offset: u64,
@@ -447,6 +487,27 @@ impl Filesystem for OnDemandFs {
             let end = (start + size as usize).min(text.len());
             return reply.data(&text[start..end]);
         }
+        if !s.cached(&f) {
+            let caller = classify_caller(req.pid());
+            let end = offset.saturating_add(size as u64);
+            if caller == Caller::FileManager && end <= HEAD {
+                return match s.head(&f) {
+                    Ok(bytes) => {
+                        let start = (offset as usize).min(bytes.len());
+                        let stop = (end as usize).min(bytes.len());
+                        reply.data(&bytes[start..stop])
+                    }
+                    Err(e) => {
+                        warn!(pair = %s.name, "could not read the start of '{}': {e:#}", f.name);
+                        reply.error(Errno::EIO)
+                    }
+                };
+            }
+            if let Err(e) = s.fetch(&f, &process_name(req.pid())) {
+                warn!(pair = %s.name, "could not download '{}': {e:#}", f.name);
+                return reply.error(Errno::EIO);
+            }
+        }
         let file = match std::fs::File::open(s.cache_file(&f.id)) {
             Ok(file) => file,
             Err(_) => return reply.error(Errno::EIO),
@@ -461,6 +522,40 @@ impl Filesystem for OnDemandFs {
             }
         }
         reply.data(&buf[..got]);
+    }
+
+    /// Not offered: the kernel then uses getattr for statx(2), permanently.
+    fn statx(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: Option<FileHandle>,
+        _flags: u32,
+        _mask: StatxMask,
+        reply: ReplyStatx,
+    ) {
+        reply.error(Errno::ENOSYS);
+    }
+
+    /// No device controls (e.g. file-flag queries): "not supported".
+    #[allow(clippy::too_many_arguments)]
+    fn ioctl(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _flags: IoctlFlags,
+        _cmd: u32,
+        _in_data: &[u8],
+        _out_size: u32,
+        reply: ReplyIoctl,
+    ) {
+        reply.error(Errno::ENOTTY);
+    }
+
+    /// Nothing to flush on a read-only file system.
+    fn flush(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _lock: LockOwner, reply: ReplyEmpty) {
+        reply.ok();
     }
 
     fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
@@ -518,7 +613,7 @@ impl Filesystem for OnDemandFs {
             if classify_caller(req.pid()) == Caller::Indexer {
                 return reply.error(Errno::EACCES);
             }
-            if let Err(e) = s.fetch(&f) {
+            if let Err(e) = s.fetch(&f, &process_name(req.pid())) {
                 warn!(pair = %s.name, "could not download link '{}': {e:#}", f.name);
                 return reply.error(Errno::EIO);
             }
@@ -652,9 +747,40 @@ async fn apply_changes(shared: &Shared, env: &Env, drive_id: Option<&str>, token
         }
     }
     let mut tree = shared.tree.write().unwrap();
-    tree.ops.clear();
+    // Keep the saved listing current, so the next start is instant.
+    let ops = std::mem::take(&mut tree.ops);
+    env.db.apply(&env.cfg.name, &ops)?;
     tree.reindex(&HashMap::new());
     Ok((new_token, true))
+}
+
+/// List the whole cloud folder and save it, with the change-feed position
+/// to continue from. Used the first time, or if that position has expired.
+async fn full_listing(env: &Env, root: &str, drive_id: Option<&str>) -> Result<(RemoteTree, String)> {
+    let name = &env.cfg.name;
+    // Take the change token before listing so nothing is missed.
+    let token = env.drive.start_page_token(drive_id).await?;
+    env.status.update(name, |s| s.message = "Listing cloud files…".into());
+    let status = env.status.clone();
+    let n2 = name.clone();
+    let files = env
+        .drive
+        .list_tree(root, drive_id, |n| status.update(&n2, |s| s.message = format!("Listing cloud files… {n}")))
+        .await?;
+    env.db.clear_remote(name)?;
+    let ops: Vec<crate::db::Op> = files.iter().cloned().map(crate::db::Op::PutRemote).collect();
+    env.db.apply(name, &ops)?;
+    env.db.set_kv(name, "page_token", &token)?;
+    env.db.set_kv(name, "listing_root", root)?;
+    let mut tree = RemoteTree::new(root.to_string(), mapping(&env.cfg));
+    tree.load(files);
+    tree.reindex(&HashMap::new());
+    Ok((tree, token))
+}
+
+/// True if Drive rejected the saved change-feed position.
+fn token_expired(e: &anyhow::Error) -> bool {
+    crate::drive::api_error(e).is_some_and(|a| matches!(a.status, 400 | 404 | 410))
 }
 
 // ------------------------------------------------------------------ run
@@ -713,9 +839,11 @@ pub async fn run(env: Env, mut cmd_rx: mpsc::UnboundedReceiver<Command>) {
     };
     report(paused);
     let poll = env.cfg.poll_interval();
+    let mut first = true; // catch up with the cloud straight after mounting
     loop {
+        let wait = if std::mem::take(&mut first) { Duration::ZERO } else { poll };
         tokio::select! {
-            _ = tokio::time::sleep(poll), if !paused => {}
+            _ = tokio::time::sleep(wait), if !paused => {}
             c = cmd_rx.recv() => match c {
                 None | Some(Command::Shutdown) => break,
                 Some(Command::Pause(p)) => { paused = p; report(paused); continue; }
@@ -735,6 +863,19 @@ pub async fn run(env: Env, mut cmd_rx: mpsc::UnboundedReceiver<Command>) {
                     debug!(pair = %name, "cloud changes applied");
                 }
                 report(paused);
+            }
+            Err(e) if token_expired(&e) => {
+                // The saved position is too old: list everything again.
+                warn!(pair = %name, "the saved change position has expired; listing the cloud folder again");
+                let root = shared.tree.read().unwrap().root.clone();
+                match full_listing(&env, &root, drive_id.as_deref()).await {
+                    Ok((tree, t)) => {
+                        *shared.tree.write().unwrap() = tree;
+                        token = t;
+                        report(paused);
+                    }
+                    Err(e) => env.status.update(&name, |s| s.message = format!("{e:#}")),
+                }
             }
             Err(e) => {
                 let (state, _) = crate::engine::classify(&e, 0);
@@ -764,19 +905,28 @@ async fn start(env: &Arc<Env>) -> Result<Started> {
     let local = cfg.local.clone();
     tokio::task::spawn_blocking(move || prepare_mountpoint(&local)).await??;
 
-    // Take the change token before listing so nothing is missed.
-    let token = env.drive.start_page_token(drive_id.as_deref()).await?;
-    env.status.update(&name, |s| s.message = "Listing cloud files…".into());
-    let status = env.status.clone();
-    let n2 = name.clone();
-    let files = env
-        .drive
-        .list_tree(&root, drive_id.as_deref(), |n| status.update(&n2, |s| s.message = format!("Listing cloud files… {n}")))
-        .await?;
-    let mut tree = RemoteTree::new(root.clone(), mapping(cfg));
-    tree.load(files);
-    tree.reindex(&HashMap::new());
-    env.db.set_kv(&name, "page_token", &token)?;
+    // Start from the saved listing if there is one (it is brought up to
+    // date from the change feed right after mounting); list in full only
+    // the first time.
+    let saved = match (env.db.get_kv(&name, "page_token")?, env.db.get_kv(&name, "listing_root")?) {
+        (Some(t), Some(r)) if r == root => {
+            let files = env.db.load_remote(&name)?;
+            (!files.is_empty()).then(|| {
+                let mut tree = RemoteTree::new(root.clone(), mapping(cfg));
+                tree.load(files);
+                tree.reindex(&HashMap::new());
+                (tree, t)
+            })
+        }
+        _ => None,
+    };
+    let (tree, token) = match saved {
+        Some(x) => {
+            info!(pair = %name, "using the saved cloud listing; catching up with changes");
+            x
+        }
+        None => full_listing(env, &root, drive_id.as_deref()).await?,
+    };
 
     let shared = Arc::new(Shared {
         name: name.clone(),
@@ -789,6 +939,7 @@ async fn start(env: &Arc<Env>) -> Result<Started> {
         email: env.email.clone(),
         acknowledge_abuse: cfg.acknowledge_abuse,
         downloads: Mutex::new(HashMap::new()),
+        heads: Mutex::new(HashMap::new()),
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
     });

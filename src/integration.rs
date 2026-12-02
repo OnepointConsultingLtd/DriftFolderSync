@@ -121,36 +121,75 @@ fn plugin_path_active() -> bool {
     std::env::var_os("QT_PLUGIN_PATH").is_some_and(|v| std::env::split_paths(&v).any(|p| p == root))
 }
 
-/// One line per file manager, for display.
-pub fn status() -> Vec<String> {
+/// How a status line should be shown.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Level {
+    /// Working.
+    Ready,
+    /// Set up, but something is still needed from the user.
+    ActionNeeded,
+    /// Not set up.
+    Off,
+}
+
+pub struct Line {
+    pub level: Level,
+    pub text: String,
+}
+
+fn line(level: Level, text: impl Into<String>) -> Line {
+    Line { level, text: text.into() }
+}
+
+/// One line per file manager found on this computer.
+pub fn status() -> Vec<Line> {
+    use Level::*;
     let mut out = vec![];
     let inst = installed();
     if on_path("dolphin") {
         out.push(match (inst, plugin_file().exists(), plugin_path_active()) {
-            (false, _, _) => "Dolphin: not set up".into(),
-            (true, false, _) => "Dolphin: menu set up; icons unavailable in this build".into(),
-            (true, true, false) => "Dolphin: set up; icons appear after you log out and back in".into(),
-            (true, true, true) => "Dolphin: icons and menu set up".into(),
+            (false, _, _) => line(Off, "Dolphin: not set up"),
+            (true, false, _) => line(ActionNeeded, "Dolphin: right-click menu ready; this build has no icon plugin"),
+            (true, true, false) => {
+                line(ActionNeeded, "Dolphin: right-click menu ready; log out and back in once to see the icons")
+            }
+            (true, true, true) => line(Ready, "Dolphin: icons and right-click menu ready"),
         });
     }
     if on_path("nautilus") {
         out.push(match (inst, nautilus_python()) {
-            (_, false) => "Files (Nautilus): needs the python3-nautilus package".into(),
-            (false, true) => "Files (Nautilus): not set up".into(),
-            (true, true) => "Files (Nautilus): set up (restart it with `nautilus -q` to load)".into(),
+            (_, false) => line(ActionNeeded, "Files (Nautilus): install the python3-nautilus package first"),
+            (false, true) => line(Off, "Files (Nautilus): not set up"),
+            (true, true) => line(Ready, "Files (Nautilus): ready (if it was open, restart it with `nautilus -q`)"),
         });
     }
     if on_path("nemo") {
         out.push(match (inst, nemo_python()) {
-            (_, false) => "Nemo: needs the nemo-python package".into(),
-            (false, true) => "Nemo: not set up".into(),
-            (true, true) => "Nemo: set up (restart it with `nemo -q` to load)".into(),
+            (_, false) => line(ActionNeeded, "Nemo: install the nemo-python package first"),
+            (false, true) => line(Off, "Nemo: not set up"),
+            (true, true) => line(Ready, "Nemo: ready (if it was open, restart it with `nemo -q`)"),
         });
     }
     if out.is_empty() {
-        out.push("No supported file manager (Dolphin, Nautilus, Nemo) found.".into());
+        out.push(line(Off, "No supported file manager (Dolphin, Files/Nautilus, Nemo) found"));
     }
     out
+}
+
+/// Status for a terminal.
+pub fn status_text() -> String {
+    status()
+        .iter()
+        .map(|l| {
+            let mark = match l.level {
+                Level::Ready => "✔",
+                Level::ActionNeeded => "!",
+                Level::Off => "-",
+            };
+            format!("{mark} {}", l.text)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn write(path: &Path, text: &str, mode: u32) -> Result<()> {
@@ -162,13 +201,16 @@ fn write(path: &Path, text: &str, mode: u32) -> Result<()> {
 }
 
 /// Install (or refresh) the integration for every supported file manager.
-pub fn install() -> Result<()> {
+/// Returns what was done, for display.
+pub fn install() -> Result<Vec<String>> {
+    let mut done = vec![];
     let cmd = command();
     write(&emblem("driftfoldersync-cloud"), EMBLEM_CLOUD, 0o644)?;
     write(&emblem("driftfoldersync-local"), EMBLEM_LOCAL, 0o644)?;
 
     // Dolphin: service menus must be executable to be trusted.
     write(&service_menu(), &SERVICE_MENU.replace("__COMMAND__", &shell_quote(&cmd)), 0o755)?;
+    done.push(format!("Dolphin right-click menu: {}", service_menu().display()));
     if let Some(src) = bundled_plugin() {
         let dst = plugin_file();
         std::fs::create_dir_all(dst.parent().unwrap())?;
@@ -185,6 +227,12 @@ pub fn install() -> Result<()> {
             ),
             0o755,
         )?;
+        done.push(format!("Dolphin icon plugin: {}", plugin_file().display()));
+        if !plugin_path_active() {
+            done.push("Log out and back in once so that Dolphin finds the icon plugin.".into());
+        }
+    } else {
+        done.push("This build has no Dolphin icon plugin; only the right-click menu was set up.".into());
     }
 
     // Nautilus and Nemo (harmless if they or their Python support are absent).
@@ -193,17 +241,23 @@ pub fn install() -> Result<()> {
     };
     write(&nautilus_ext(), &py("Nautilus", "4.0"), 0o644)?;
     write(&nemo_ext(), &py("Nemo", "3.0"), 0o644)?;
+    if on_path("nautilus") {
+        done.push(format!("Files (Nautilus) extension: {}", nautilus_ext().display()));
+    }
+    if on_path("nemo") {
+        done.push(format!("Nemo extension: {}", nemo_ext().display()));
+    }
 
     std::fs::create_dir_all(paths::config_dir())?;
     std::fs::write(marker(), env!("CARGO_PKG_VERSION"))?;
     info!("file-manager integration installed");
-    Ok(())
+    Ok(done)
 }
 
 /// After an update, refresh the installed files from the new version.
 pub fn refresh_if_installed() {
     if installed() && std::fs::read_to_string(marker()).ok().as_deref() != Some(env!("CARGO_PKG_VERSION")) {
-        if let Err(e) = install() {
+        if let Err(e) = install().map(|_| ()) {
             tracing::warn!("could not refresh the file-manager integration: {e:#}");
         }
     }
