@@ -23,6 +23,7 @@ mod db;
 mod drive;
 mod engine;
 mod gui;
+mod install;
 mod ipc;
 mod limiter;
 mod localfs;
@@ -34,6 +35,7 @@ mod setup;
 mod status;
 mod tray;
 mod tree;
+mod update;
 mod util;
 mod watcher;
 
@@ -102,6 +104,20 @@ enum Cmd {
     Quit,
     /// Print the settings file path.
     ConfigPath,
+    /// AppImage: move to ~/Applications and add the menu entry.
+    Install,
+    /// AppImage: remove the menu entry, login item and the AppImage.
+    Uninstall {
+        /// Also delete settings and sync state.
+        #[arg(long)]
+        purge: bool,
+    },
+    /// AppImage: update to the latest release.
+    Update {
+        /// Only report whether an update is available.
+        #[arg(long)]
+        check: bool,
+    },
     /// Copy your accounts and folders to another computer.
     #[command(subcommand)]
     Setup(SetupCmd),
@@ -222,7 +238,36 @@ fn main() {
 async fn run(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Gui => unreachable!(),
-        Cmd::Daemon { no_tray } => daemon::run(no_tray).await,
+        Cmd::Daemon { no_tray } => {
+            install::startup_migration()?;
+            daemon::run(no_tray).await
+        }
+        Cmd::Install => {
+            let p = install::install()?;
+            println!("Installed to {}; DriftFolderSync is now in your application menu.", p.display());
+            Ok(())
+        }
+        Cmd::Uninstall { purge } => {
+            let _ = ipc::request(&Request::Quit).await;
+            install::uninstall(purge)?;
+            println!("Uninstalled.{}", if purge { "" } else { " Your settings were kept." });
+            Ok(())
+        }
+        Cmd::Update { check } => match update::check().await? {
+            None => {
+                println!("DriftFolderSync {} is up to date.", env!("CARGO_PKG_VERSION"));
+                Ok(())
+            }
+            Some(rel) if check => {
+                println!("Version {} is available: {}", rel.version, rel.notes_url);
+                Ok(())
+            }
+            Some(rel) => {
+                let p = update::apply(&rel, |_, _| {}).await?;
+                println!("Updated {} to version {}. Restart DriftFolderSync to use it.", p.display(), rel.version);
+                Ok(())
+            }
+        },
         Cmd::Status { json } => {
             let r = ipc::request(&Request::Status).await?;
             let st = r.status.unwrap_or_default();

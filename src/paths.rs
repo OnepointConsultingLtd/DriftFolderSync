@@ -49,3 +49,29 @@ pub fn socket_path() -> PathBuf {
 pub fn in_flatpak() -> bool {
     std::path::Path::new("/.flatpak-info").exists()
 }
+
+static SELF_OVERRIDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// The AppImage file this process was started from, if any (after a
+/// self-install, its new location).
+pub fn appimage() -> Option<PathBuf> {
+    if let Some(p) = SELF_OVERRIDE.lock().unwrap().clone() {
+        return Some(p);
+    }
+    std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Record that the AppImage now lives at `p` (after moving it).
+pub fn set_appimage(p: PathBuf) {
+    *SELF_OVERRIDE.lock().unwrap() = Some(p);
+}
+
+/// What to run to start another instance of this program. Inside an
+/// AppImage this is the AppImage file, not the binary in its temporary
+/// mount, which disappears when the launching process exits.
+pub fn self_exe() -> std::io::Result<PathBuf> {
+    match appimage() {
+        Some(p) => Ok(p),
+        None => std::env::current_exe(),
+    }
+}

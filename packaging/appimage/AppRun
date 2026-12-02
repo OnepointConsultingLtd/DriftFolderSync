@@ -1,0 +1,9 @@
+#!/bin/sh
+# Start the Qt build (native look) when the system has Qt 6, otherwise the
+# build that uses Slint's own style and needs no Qt.
+here="$(dirname "$(readlink -f "$0")")"
+bin="$here/usr/bin/driftfoldersync"
+if [ -z "$DRIFTFOLDERSYNC_NO_QT" ] && "$bin-qt" --version > /dev/null 2>&1; then
+    exec "$bin-qt" "$@"
+fi
+exec "$bin" "$@"

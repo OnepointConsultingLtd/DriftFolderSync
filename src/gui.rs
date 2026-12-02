@@ -205,6 +205,7 @@ fn general_row(g: &config::General) -> GeneralCfg {
         transfers: g.max_concurrent_transfers as i32,
         nice: g.nice,
         start_at_login: g.start_at_login,
+        check_updates: g.check_for_updates,
     }
 }
 
@@ -247,6 +248,7 @@ struct App {
     tree_rows: Rc<VecModel<TreeRow>>,
     confirm: RefCell<Option<(String, Instant)>>,
     toast_timer: slint::Timer,
+    update: RefCell<Option<crate::update::Release>>,
 }
 
 impl App {
@@ -583,6 +585,7 @@ pub fn run(rt: Handle) -> Result<()> {
         tree_rows,
         confirm: RefCell::new(None),
         toast_timer: slint::Timer::default(),
+        update: RefCell::new(None),
     });
     app.load_config();
 
@@ -637,6 +640,9 @@ pub fn run(rt: Handle) -> Result<()> {
     }
 
     wire(&app, &ui);
+    if !demo_mode {
+        startup_checks(&app);
+    }
     if std::env::var_os("DRIFTFOLDERSYNC_DEMO").is_some() {
         demo::fill(&ui);
     }
@@ -646,6 +652,9 @@ pub fn run(rt: Handle) -> Result<()> {
     }
     ui.run()?;
     let _ = std::fs::remove_file(&sock);
+    if RELAUNCH.load(std::sync::atomic::Ordering::SeqCst) {
+        launch();
+    }
     Ok(())
 }
 
@@ -1132,6 +1141,113 @@ fn wire(app: &Rc<App>, ui: &MainWindow) {
         });
     }
 
+    // ---- AppImage: install, updates, uninstall
+    {
+        let a = app.clone();
+        ui.on_install_app(move || {
+            a.ui().set_install_open(false);
+            match crate::install::install() {
+                Ok(p) => a.toast(format!("Installed to {}. DriftFolderSync is now in your application menu.", p.display()), false),
+                Err(e) => a.toast(format!("Could not install: {e:#}"), true),
+            }
+        });
+    }
+    {
+        let a = app.clone();
+        ui.on_decline_install(move || {
+            a.ui().set_install_open(false);
+            let _ = crate::install::decline();
+            a.toast("Running from its current location. You can install it later with `driftfoldersync install`.", false);
+        });
+    }
+    {
+        let a = app.clone();
+        ui.on_check_update(move || check_update(&a, true));
+    }
+    {
+        let a = app.clone();
+        ui.on_apply_update(move || {
+            let Some(rel) = a.update.borrow().clone() else { return };
+            let ui = a.ui();
+            ui.set_update_busy(true);
+            ui.set_update_status(ss(format!("Downloading version {}…", rel.version)));
+            let w = ui.as_weak();
+            let progress = move |done: u64, total: u64| {
+                if total == 0 {
+                    return;
+                }
+                let pct = done * 100 / total;
+                let w = w.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = w.upgrade() {
+                        ui.set_update_status(ss(format!("Downloading… {pct}%")));
+                    }
+                });
+            };
+            let rel2 = rel.clone();
+            a.run(async move { crate::update::apply(&rel2, progress).await }, move |app, r| {
+                let ui = app.ui();
+                ui.set_update_busy(false);
+                match r {
+                    Ok(_) => {
+                        ui.set_update_ready(true);
+                        ui.set_update_status(ss(format!("Version {} is installed. Restart to start using it.", rel.version)));
+                    }
+                    Err(e) => ui.set_update_status(ss(format!("The update failed: {e:#}"))),
+                }
+            });
+        });
+    }
+    {
+        let a = app.clone();
+        ui.on_restart_app(move || {
+            let was_running = a.ui().get_daemon_running();
+            a.run(
+                async move {
+                    if was_running {
+                        let _ = ipc::request(&Request::Quit).await;
+                        for _ in 0..50 {
+                            if !ipc::daemon_running().await {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                    }
+                    was_running
+                },
+                |_, was_running| {
+                    if was_running {
+                        let _ = start_daemon();
+                    }
+                    relaunch_gui();
+                },
+            );
+        });
+    }
+    {
+        let a = app.clone();
+        ui.on_uninstall_app(move || {
+            if !a.confirmed(
+                "uninstall",
+                "Press “Uninstall…” again to confirm. Syncing stops and DriftFolderSync is removed; your files and settings are kept.",
+            ) {
+                return;
+            }
+            a.run(
+                async {
+                    let _ = ipc::request(&Request::Quit).await;
+                    crate::install::uninstall(false)
+                },
+                |app, r| match r {
+                    Ok(()) => {
+                        let _ = slint::quit_event_loop();
+                    }
+                    Err(e) => app.toast(format!("Could not uninstall: {e:#}"), true),
+                },
+            );
+        });
+    }
+
     // ---- preferences
     {
         let a = app.clone();
@@ -1150,6 +1266,7 @@ fn wire(app: &Rc<App>, ui: &MainWindow) {
             cfg.max_concurrent_transfers = g.transfers.clamp(1, 16) as usize;
             cfg.nice = g.nice.clamp(0, 19);
             cfg.start_at_login = g.start_at_login;
+            cfg.check_for_updates = g.check_updates;
             if let Err(e) = config::update_general(&cfg) {
                 a.toast(format!("{e:#}"), true);
                 return;
@@ -1202,10 +1319,75 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// Flatpak migration, the AppImage install offer and the daily update check.
+fn startup_checks(app: &Rc<App>) {
+    use crate::install::{self, Integration, Migration};
+    let ui = app.ui();
+    match install::migrate_from_flatpak() {
+        Ok(Migration::FlatpakRunning) => app.toast(
+            "The Flatpak version of DriftFolderSync is still running. Quit it from its tray icon, then reopen this \
+             window to carry your settings over.",
+            true,
+        ),
+        Ok(_) => {}
+        Err(e) => app.toast(format!("Could not copy settings from the Flatpak version: {e:#}"), true),
+    }
+    if install::take_migration_notice() {
+        app.load_config();
+        app.toast(
+            "Your settings were carried over from the Flatpak version. Sign in to each account again on the \
+             Accounts page, then uninstall the Flatpak.",
+            false,
+        );
+    }
+    let integration = install::integration();
+    ui.set_is_appimage(integration != Integration::NotAppImage);
+    if let Integration::Elsewhere { path, declined: false } = integration {
+        ui.set_install_from(ss(path.to_string_lossy()));
+        ui.set_install_open(true);
+    }
+    if crate::update::due() {
+        check_update(app, false);
+    } else if paths::appimage().is_some() {
+        ui.set_update_status(ss(format!("You have version {}.", env!("CARGO_PKG_VERSION"))));
+    }
+}
+
+fn check_update(app: &Rc<App>, explicit: bool) {
+    let ui = app.ui();
+    ui.set_update_busy(true);
+    ui.set_update_status(ss("Checking for updates…"));
+    app.run(crate::update::check(), move |app, r| {
+        let ui = app.ui();
+        ui.set_update_busy(false);
+        match r {
+            Ok(Some(rel)) => {
+                ui.set_update_status(ss(format!(
+                    "Version {} is available (you have {}).",
+                    rel.version,
+                    env!("CARGO_PKG_VERSION")
+                )));
+                ui.set_update_version(ss(&rel.version));
+                if !explicit {
+                    app.toast(format!("DriftFolderSync {} is available: see About to update.", rel.version), false);
+                }
+                *app.update.borrow_mut() = Some(rel);
+            }
+            Ok(None) => {
+                ui.set_update_version(ss(""));
+                ui.set_update_status(ss(format!("You have the latest version ({}).", env!("CARGO_PKG_VERSION"))));
+            }
+            Err(e) => {
+                ui.set_update_status(ss(format!("Could not check for updates: {e:#}")));
+            }
+        }
+    });
+}
+
 /// Launch the background service as an independent process.
 pub fn start_daemon() -> Result<()> {
     use std::os::unix::process::CommandExt;
-    let exe = std::env::current_exe()?;
+    let exe = crate::paths::self_exe()?;
     std::process::Command::new(exe)
         .arg("daemon")
         .stdin(std::process::Stdio::null())
@@ -1216,10 +1398,19 @@ pub fn start_daemon() -> Result<()> {
     Ok(())
 }
 
+static RELAUNCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Close this window and start a fresh one (the new version after an
+/// update), once this one has let go of its single-instance socket.
+fn relaunch_gui() {
+    RELAUNCH.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = slint::quit_event_loop();
+}
+
 /// Open the window from elsewhere (tray): a separate process.
 pub fn launch() {
     use std::os::unix::process::CommandExt;
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = crate::paths::self_exe() {
         let _ = std::process::Command::new(exe)
             .arg("gui")
             .stdin(std::process::Stdio::null())

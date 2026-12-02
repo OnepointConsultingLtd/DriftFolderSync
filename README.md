@@ -1,8 +1,8 @@
 # DriftFolderSync
 
 Real-time, two-way synchronisation between folders on Linux and Google Drive,
-with several Google accounts side by side. Written in Rust and packaged as a
-Flatpak.
+with several Google accounts side by side. Written in Rust and packaged as an
+AppImage for Ubuntu 26.04 and newer.
 
 > **DriftFolderSync is an independent, unofficial project.** It is not affiliated
 > with, endorsed by or sponsored by Google LLC. "Google Drive", "Google Docs"
@@ -57,7 +57,7 @@ Compared with Drive for desktop (Windows/macOS):
 | Notifications | ✅ conflicts, sign-in problems, full storage, held-back deletions |
 | Settings and status window | ✅ overview, per-folder settings, cloud folder browser, selective-sync picker, account set-up guide, preferences, activity and log |
 | Tray icon with status, activity and storage use | ✅ StatusNotifierItem (KDE, GNOME with AppIndicator extension, Xfce, …) |
-| Start at login | ✅ Background portal (Flatpak) or XDG autostart |
+| Start at login | ✅ XDG autostart |
 | Deleted files are recoverable | ✅ cloud deletions go to the Drive bin; local ones to your Trash |
 | Large deletion warning | ✅ more than `delete_guard` deletions wait for confirmation |
 | Selective sync | ✅ `include_folders` / `exclude_folders` and glob `exclude` patterns |
@@ -66,43 +66,52 @@ Compared with Drive for desktop (Windows/macOS):
 | Resumable uploads of large files, MD5 verification | ✅ |
 | Renames and moves without re-uploading | ✅ detected by inode locally and by file ID remotely |
 | Symbolic links | ✅ optional, compatible with `rclone --links` (`.rclonelink`); when off, `.rclonelink` files in the cloud are left alone |
-| Streaming (files on demand) | ❌ needs a FUSE file system, which a Flatpak sandbox cannot mount. All synced files are stored locally, as in mirror mode. |
+| Streaming (files on demand) | 🚧 in development (see [the design](docs/design/files-on-demand.md)); all synced files are stored locally for now |
 | Google Photos backup | ❌ not implemented |
 
 ## Install
 
-### Flatpak from a release (easiest)
+### AppImage from a release (easiest)
 
-Download `DriftFolderSync-<version>-x86_64.flatpak` from the
-[Releases page](https://github.com/OnepointConsultingLtd/DriftFolderSync/releases), then:
+Needs Ubuntu 26.04 or newer, or another distribution of that age (Kubuntu,
+Linux Mint, Fedora, Arch, …). Download `DriftFolderSync-<version>-x86_64.AppImage`
+from the [Releases page](https://github.com/OnepointConsultingLtd/DriftFolderSync/releases),
+then:
 
 ```sh
-flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-flatpak install --user DriftFolderSync-*-x86_64.flatpak
+chmod +x DriftFolderSync-*-x86_64.AppImage
+./DriftFolderSync-*-x86_64.AppImage
 ```
 
-To update, install the newer file the same way.
+On first start it offers to **install itself**: it moves to
+`~/Applications/DriftFolderSync.AppImage` and adds itself to your application
+menu, plus a `driftfoldersync` command in `~/.local/bin`. Nothing needs root.
+(`driftfoldersync install` does the same from a terminal. If you manage
+AppImages with Gear Lever or AppImageLauncher, it leaves that to them.)
 
-### Flatpak built locally
+**Updates:** it checks the Releases page once a day and tells you when a new
+version is out; **About → Update** downloads it, verifies its checksum and
+replaces the AppImage (`driftfoldersync update` from a terminal). You can
+switch the check off in Preferences.
+
+**Uninstall:** **About → Uninstall…** or `driftfoldersync uninstall`, which
+removes the menu entry, the login item and the AppImage and keeps your settings
+(`--purge` removes them too).
+
+The window uses your desktop's Qt 6 style (Breeze on KDE) when Qt 6 is
+installed, and Slint's own style otherwise.
+
+**Coming from the Flatpak version?** On first start the AppImage copies the
+Flatpak's settings and sync state, so your folders carry on where they were.
+Quit the Flatpak first. Sign-ins can't be carried over (they were kept in the
+Flatpak's own keyring), so sign in to each account once on the Accounts page,
+then remove the Flatpak:
+`flatpak uninstall io.github.OnepointConsultingLtd.DriftFolderSync`.
+
+### Building the AppImage
 
 ```sh
-./flatpak/build.sh            # builds and installs for the current user
-./flatpak/build.sh --bundle   # also writes driftfoldersync.flatpak, a single-file installer
-```
-
-To install the bundle on another machine: `flatpak install --user driftfoldersync.flatpak`.
-
-The Flatpak has access to your home directory, so you can sync folders
-anywhere under it. To sync a folder elsewhere, grant access first:
-
-```sh
-flatpak override --user --filesystem=/data/projects io.github.OnepointConsultingLtd.DriftFolderSync
-```
-
-A shell alias makes the CLI more convenient:
-
-```sh
-alias driftfoldersync='flatpak run io.github.OnepointConsultingLtd.DriftFolderSync'
+packaging/appimage/build.sh --podman   # builds in an Ubuntu 26.04 container
 ```
 
 ### From source
@@ -269,8 +278,7 @@ Change it from the tray (**Sync frequency**) or with
 
 ## Configuration reference
 
-The settings file is `~/.config/driftfoldersync/config.toml` (Flatpak:
-`~/.var/app/io.github.OnepointConsultingLtd.DriftFolderSync/config/driftfoldersync/config.toml`).
+The settings file is `~/.config/driftfoldersync/config.toml`.
 Run `driftfoldersync config-path` to print it. Every option is documented in
 [`config.example.toml`](config.example.toml). After editing, run
 `driftfoldersync reload` or choose **Reload settings** from the tray.
@@ -290,10 +298,10 @@ driftfoldersync setup export|import <file>   copy accounts and folders to anothe
 driftfoldersync open <file.gdoc>             open a document link in the browser
 driftfoldersync autostart on|off
 driftfoldersync reload | quit | config-path
+driftfoldersync install | uninstall [--purge] | update [--check]
 ```
 
-Logs: `~/.local/share/driftfoldersync/driftfoldersync.log` (Flatpak:
-`~/.var/app/io.github.OnepointConsultingLtd.DriftFolderSync/data/driftfoldersync/driftfoldersync.log`).
+Logs: `~/.local/share/driftfoldersync/driftfoldersync.log`.
 Set `DRIFTFOLDERSYNC_LOG=debug` for more detail. On a headless machine without a
 keyring, `DRIFTFOLDERSYNC_TOKEN_STORE=file` stores tokens in a file readable only by
 you.
@@ -323,7 +331,7 @@ you.
 
 ### Releases
 
-GitHub Actions builds and tests every push to `main`; the Flatpak bundle is
+GitHub Actions builds and tests every push to `main`; the AppImage is
 kept as a build artifact for 30 days. To publish a release, set the
 version in `Cargo.toml` (and add a `<release>` entry to the metainfo file),
 commit, then tag:
@@ -332,8 +340,10 @@ commit, then tag:
 git tag v0.1.0 && git push origin v0.1.0
 ```
 
-The workflow checks that the tag matches `Cargo.toml`, builds the Flatpak
-and attaches it, with its SHA-256 checksum, to a new GitHub Release.
+The workflow checks that the tag matches `Cargo.toml`, builds the AppImage
+in an Ubuntu 26.04 container and attaches it, with its SHA-256 checksum, to a
+new GitHub Release. Installed AppImages pick it up through their daily update
+check.
 
 ### Locally
 

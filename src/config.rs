@@ -39,6 +39,8 @@ pub struct General {
     pub nice: i32,
     /// Start automatically at login.
     pub start_at_login: bool,
+    /// Check GitHub once a day for a new version (AppImage only).
+    pub check_for_updates: bool,
 }
 
 impl Default for General {
@@ -52,6 +54,7 @@ impl Default for General {
             max_concurrent_transfers: 4,
             nice: 10,
             start_at_login: false,
+            check_for_updates: true,
         }
     }
 }

@@ -32,13 +32,18 @@ url = "2"
 chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-directories = "6"
 trash = "5"
 hostname = "0.4"
 humantime = "2"
 libc = "0.2"
 bytes = "1"
-slint = { version = "1.18", default-features = false, features = ["std", "compat-1-2", "backend-qt", "backend-winit", "renderer-femtovg", "renderer-software", "accessibility"] }
+slint = { version = "1.18", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "accessibility"] }
+
+[features]
+default = ["qt"]
+# Native Qt look (Breeze on KDE). Without it the window uses Slint's own
+# style and needs no Qt libraries.
+qt = ["slint/backend-qt"]
 
 [build-dependencies]
 slint-build = "1.18"

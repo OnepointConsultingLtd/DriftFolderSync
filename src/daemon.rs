@@ -66,8 +66,20 @@ impl Controller {
         Ok(())
     }
 
+    /// Pause or resume, and remember it in the settings so that it still
+    /// applies after a restart.
     pub fn pause(&self, pair: Option<&str>, paused: bool) -> Result<()> {
-        self.send(pair, || Command::Pause(paused))
+        self.send(pair, || Command::Pause(paused))?;
+        let names: Vec<String> = match pair {
+            Some(p) => vec![p.to_string()],
+            None => self.pairs.lock().unwrap().keys().cloned().collect(),
+        };
+        for n in names {
+            if let Err(e) = config::set_pair_key(&n, "paused", paused.into()) {
+                warn!(pair = %n, "could not save the paused state: {e:#}");
+            }
+        }
+        Ok(())
     }
 
     pub fn sync_now(&self, pair: Option<&str>) -> Result<()> {
@@ -204,6 +216,30 @@ pub async fn run(no_tray: bool) -> Result<()> {
     } else {
         None
     };
+
+    // Daily update check (AppImage only); the window does the updating.
+    let notify_updates = cfg.general.notifications;
+    tokio::spawn(async move {
+        let mut announced = String::new();
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if crate::update::due() {
+                match crate::update::check().await {
+                    Ok(Some(rel)) if rel.version != announced => {
+                        info!("DriftFolderSync {} is available", rel.version);
+                        crate::notify::Notifier::new(notify_updates).send(
+                            "DriftFolderSync update available",
+                            &format!("Version {} is available. Open DriftFolderSync → About to update.", rel.version),
+                        );
+                        announced = rel.version;
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::debug!("update check failed: {e:#}"),
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    });
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;

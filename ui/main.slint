@@ -69,6 +69,7 @@ export struct GeneralCfg {
     transfers: int,
     nice: int,
     start-at-login: bool,
+    check-updates: bool,
 }
 
 export struct TreeRow {
@@ -657,6 +658,7 @@ component PreferencesPage inherits VerticalBox {
                     Field { label: "Start at login"; Switch { checked <=> cfg.start-at-login; } }
                     Field { label: "Tray icon"; Switch { checked <=> cfg.tray; } }
                     Field { label: "Notifications"; hint: "Conflicts, sign-in problems, held-back deletions"; Switch { checked <=> cfg.notifications; } }
+                    Field { label: "Check for updates"; hint: "Once a day, from the project's GitHub releases (AppImage only)"; Switch { checked <=> cfg.check-updates; } }
                 }
             }
             GroupBox {
@@ -751,7 +753,16 @@ component ActivityPage inherits VerticalBox {
 
 component AboutPage inherits VerticalBox {
     in property <string> version;
+    in property <bool> is-appimage;
+    in property <string> update-status;
+    in property <string> update-version;
+    in property <bool> update-busy;
+    in property <bool> update-ready;
     callback open-url(string);
+    callback check-update();
+    callback apply-update();
+    callback restart-app();
+    callback uninstall-app();
     alignment: start;
     HorizontalLayout {
         spacing: 16px;
@@ -772,6 +783,60 @@ component AboutPage inherits VerticalBox {
         Button { text: "Report a problem"; clicked => { root.open-url("https://github.com/OnepointConsultingLtd/DriftFolderSync/issues"); } }
         Button { text: "Licence"; clicked => { root.open-url("https://www.gnu.org/licenses/gpl-3.0.html"); } }
         Rectangle { horizontal-stretch: 1; }
+    }
+    if is-appimage: GroupBox {
+        title: "Updates";
+        VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                if update-busy: Spinner { indeterminate: true; width: 20px; height: 20px; }
+                Text { text: update-status; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Button { text: "Check for updates"; enabled: !update-busy && !update-ready; clicked => { root.check-update(); } }
+                if update-version != "" && !update-ready: Button {
+                    text: "Update to " + update-version;
+                    primary: true;
+                    enabled: !update-busy;
+                    clicked => { root.apply-update(); }
+                }
+                if update-ready: Button { text: "Restart now"; primary: true; clicked => { root.restart-app(); } }
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "Uninstall…"; enabled: !update-busy; clicked => { root.uninstall-app(); } }
+            }
+        }
+    }
+}
+
+component InstallDialog inherits Rectangle {
+    in property <string> from;
+    callback install();
+    callback decline();
+    background: #00000080;
+    TouchArea { }   // modal: swallow clicks
+    Rectangle {
+        width: min(parent.width - 40px, 520px);
+        height: inner.preferred-height;
+        background: Palette.background;
+        border-radius: 8px;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #0006;
+        inner := VerticalBox {
+            Text { text: "Install DriftFolderSync?"; font-size: 18px; font-weight: 600; }
+            Text {
+                text: "Move it to ~/Applications and add it to your application menu? Start at login, the file-manager integration and updates rely on it staying in one place.";
+                wrap: word-wrap;
+            }
+            Hint { text: "Currently running from " + from; }
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "Run from here"; clicked => { root.decline(); } }
+                Button { text: "Install"; primary: true; clicked => { root.install(); } }
+            }
+        }
     }
 }
 
@@ -885,6 +950,19 @@ export component MainWindow inherits Window {
     in property <string> toast;
     in property <bool> toast-error;
 
+    in property <bool> is-appimage;
+    in property <string> update-status;
+    in property <string> update-version;
+    in property <bool> update-busy;
+    in property <bool> update-ready;
+    in property <bool> install-open;
+    in property <string> install-from;
+    callback check-update();
+    callback apply-update();
+    callback restart-app();
+    callback uninstall-app();
+    callback install-app();
+    callback decline-install();
     in property <bool> tree-open;
     in property <bool> tree-pick;
     in property <string> tree-title;
@@ -1007,7 +1085,16 @@ export component MainWindow inherits Window {
             }
             if page == 5: AboutPage {
                 version: version;
+                is-appimage: is-appimage;
+                update-status: update-status;
+                update-version: update-version;
+                update-busy: update-busy;
+                update-ready: update-ready;
                 open-url(u) => { root.open-url(u); }
+                check-update => { root.check-update(); }
+                apply-update => { root.apply-update(); }
+                restart-app => { root.restart-app(); }
+                uninstall-app => { root.uninstall-app(); }
             }
 
             if toast != "": Rectangle {
@@ -1026,6 +1113,14 @@ export component MainWindow inherits Window {
                 }
             }
         }
+    }
+
+    if install-open: InstallDialog {
+        width: parent.width;
+        height: parent.height;
+        from: install-from;
+        install => { root.install-app(); }
+        decline => { root.decline-install(); }
     }
 
     if tree-open: TreeDialog {

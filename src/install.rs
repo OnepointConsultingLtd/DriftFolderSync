@@ -1,0 +1,329 @@
+//! AppImage self-installation and desktop integration, and the one-off
+//! migration of settings from the earlier Flatpak build.
+//!
+//! An AppImage is a single file. "Installing" moves it to
+//! `~/Applications/DriftFolderSync.AppImage` (a stable path, so the menu
+//! entry, the login item and self-updates keep working) and writes the menu
+//! entry, icon and MIME type into `~/.local/share`. Nothing needs root.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use tracing::{info, warn};
+
+use crate::paths::{self, APP_ID};
+
+const DESKTOP_MAIN: &str = include_str!("../data/io.github.OnepointConsultingLtd.DriftFolderSync.desktop");
+const DESKTOP_OPEN: &str = include_str!("../data/io.github.OnepointConsultingLtd.DriftFolderSync.Open.desktop");
+const MIME_XML: &str = include_str!("../data/io.github.OnepointConsultingLtd.DriftFolderSync.mime.xml");
+const ICON_SVG: &str = include_str!("../data/icons/io.github.OnepointConsultingLtd.DriftFolderSync.svg");
+
+fn data_home() -> PathBuf {
+    match std::env::var_os("XDG_DATA_HOME") {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => paths::home().join(".local/share"),
+    }
+}
+
+/// Where an installed AppImage lives.
+pub fn install_path() -> PathBuf {
+    paths::home().join("Applications").join("DriftFolderSync.AppImage")
+}
+
+fn apps_dir() -> PathBuf {
+    data_home().join("applications")
+}
+fn main_desktop() -> PathBuf {
+    apps_dir().join(format!("{APP_ID}.desktop"))
+}
+fn open_desktop() -> PathBuf {
+    apps_dir().join(format!("{APP_ID}.Open.desktop"))
+}
+fn icon_file() -> PathBuf {
+    data_home().join("icons/hicolor/scalable/apps").join(format!("{APP_ID}.svg"))
+}
+fn mime_file() -> PathBuf {
+    data_home().join("mime/packages").join(format!("{APP_ID}.xml"))
+}
+fn bin_link() -> PathBuf {
+    paths::home().join(".local/bin/driftfoldersync")
+}
+fn declined_marker() -> PathBuf {
+    paths::config_dir().join("appimage-install-declined")
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Integration {
+    /// Not running from an AppImage (from source, or a distribution package).
+    NotAppImage,
+    /// Installed at the standard location with our menu entry.
+    Installed,
+    /// Another tool (Gear Lever, AppImageLauncher, …) manages this AppImage.
+    Managed,
+    /// Running from somewhere else; the user may be offered to install.
+    Elsewhere { path: PathBuf, declined: bool },
+}
+
+pub fn integration() -> Integration {
+    let Some(me) = paths::appimage() else { return Integration::NotAppImage };
+    if me == install_path() && main_desktop().exists() {
+        return Integration::Installed;
+    }
+    if managed_elsewhere(&me) || appimage_manager_present() {
+        return Integration::Managed;
+    }
+    Integration::Elsewhere { path: me, declined: declined_marker().exists() }
+}
+
+/// True if some other menu entry (written by an AppImage manager) already
+/// launches this file.
+fn managed_elsewhere(me: &Path) -> bool {
+    let me = me.to_string_lossy();
+    let Ok(rd) = std::fs::read_dir(apps_dir()) else { return false };
+    rd.flatten().any(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        name.ends_with(".desktop")
+            && !name.starts_with(APP_ID)
+            && std::fs::read_to_string(e.path()).is_ok_and(|t| t.contains(me.as_ref()))
+    })
+}
+
+/// AppImageLauncher integrates AppImages itself (and watches
+/// ~/Applications), so ours would only duplicate its menu entries.
+fn appimage_manager_present() -> bool {
+    std::env::var_os("DRIFTFOLDERSYNC_IGNORE_APPIMAGELAUNCHER").is_none()
+        && ["/usr/bin/appimagelauncherd", "/usr/bin/AppImageLauncher", "/opt/appimagelauncher.AppDir"]
+        .iter()
+        .any(|p| Path::new(p).exists())
+}
+
+pub fn decline() -> Result<()> {
+    std::fs::create_dir_all(paths::config_dir())?;
+    std::fs::write(declined_marker(), b"")?;
+    Ok(())
+}
+
+/// Quote a path for a desktop entry's Exec key.
+fn exec_quote(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        if matches!(c, '"' | '`' | '$' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    // Desktop entries also treat '%' specially.
+    out.replace('%', "%%")
+}
+
+fn with_exec(template: &str, exe: &Path) -> String {
+    let mut out = String::new();
+    for line in template.lines() {
+        if let Some(rest) = line.strip_prefix("Exec=driftfoldersync") {
+            out.push_str(&format!("Exec={}{rest}\nTryExec={}\n", exec_quote(exe), exec_quote(exe)));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Move the running AppImage to the standard location and integrate it.
+pub fn install() -> Result<PathBuf> {
+    let me = paths::appimage().context("not running from an AppImage")?;
+    if appimage_manager_present() {
+        bail!("AppImageLauncher is installed and manages your AppImages; use its \"Integrate and run\" instead");
+    }
+    let target = install_path();
+    if me != target {
+        std::fs::create_dir_all(target.parent().unwrap())?;
+        match std::fs::rename(&me, &target) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                let tmp = target.with_extension("AppImage.part");
+                std::fs::copy(&me, &tmp)?;
+                std::fs::rename(&tmp, &target)?;
+                let _ = std::fs::remove_file(&me);
+            }
+            Err(e) => return Err(e).with_context(|| format!("moving {} to {}", me.display(), target.display())),
+        }
+        paths::set_appimage(target.clone());
+    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))?;
+    integrate(&target)?;
+    let _ = std::fs::remove_file(declined_marker());
+    info!("installed to {}", target.display());
+    Ok(target)
+}
+
+/// Write the menu entries, icon, MIME type and `~/.local/bin` link for `exe`.
+pub fn integrate(exe: &Path) -> Result<()> {
+    for (path, text) in [
+        (main_desktop(), with_exec(DESKTOP_MAIN, exe)),
+        (open_desktop(), with_exec(DESKTOP_OPEN, exe)),
+        (icon_file(), ICON_SVG.to_string()),
+        (mime_file(), MIME_XML.to_string()),
+    ] {
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(&path, text)?;
+    }
+    let link = bin_link();
+    let ours = std::fs::read_link(&link).is_ok_and(|t| t == exe || t.ends_with("DriftFolderSync.AppImage"));
+    if ours || link.symlink_metadata().is_err() {
+        let _ = std::fs::remove_file(&link);
+        std::fs::create_dir_all(link.parent().unwrap())?;
+        std::os::unix::fs::symlink(exe, &link)?;
+    }
+    // Point an existing login item at the new location.
+    if crate::autostart::is_enabled() {
+        let _ = crate::autostart::write_entry(exe);
+    }
+    refresh_caches();
+    Ok(())
+}
+
+fn refresh_caches() {
+    let run = |cmd: &str, arg: PathBuf| {
+        let _ = std::process::Command::new(cmd)
+            .arg(arg)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    };
+    run("update-mime-database", data_home().join("mime"));
+    run("update-desktop-database", apps_dir());
+    let _ = std::process::Command::new("kbuildsycoca6")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Remove the menu entries, login item, link and (if installed) the
+/// AppImage itself. Settings and sync state are kept unless `purge`.
+pub fn uninstall(purge: bool) -> Result<()> {
+    for p in [main_desktop(), open_desktop(), icon_file(), mime_file()] {
+        let _ = std::fs::remove_file(p);
+    }
+    let link = bin_link();
+    if std::fs::read_link(&link).is_ok_and(|t| t.ends_with("DriftFolderSync.AppImage") || Some(&t) == paths::appimage().as_ref()) {
+        let _ = std::fs::remove_file(&link);
+    }
+    crate::autostart::remove_entry();
+    let _ = std::fs::remove_file(install_path());
+    if purge {
+        let _ = std::fs::remove_dir_all(paths::config_dir());
+        let _ = std::fs::remove_dir_all(paths::data_dir());
+    }
+    refresh_caches();
+    Ok(())
+}
+
+// ------------------------------------------------------------------ Flatpak migration
+
+fn flatpak_root() -> PathBuf {
+    paths::home().join(".var/app").join(APP_ID)
+}
+
+fn flatpak_running() -> bool {
+    std::process::Command::new("flatpak")
+        .args(["ps", "--columns=application"])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == APP_ID))
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Migration {
+    NotNeeded,
+    Done,
+    /// The Flatpak version is still running; it must be quit first.
+    FlatpakRunning,
+}
+
+fn migrated_marker() -> PathBuf {
+    paths::config_dir().join("migrated-from-flatpak")
+}
+
+/// True once after a migration, for the window to explain what happened.
+pub fn take_migration_notice() -> bool {
+    let m = migrated_marker();
+    let shown = m.with_extension("shown");
+    if m.exists() && !shown.exists() {
+        let _ = std::fs::write(&shown, b"");
+        return true;
+    }
+    false
+}
+
+/// Copy the settings and sync state of the Flatpak build, if this
+/// installation has none yet. Sign-in tokens can't be carried over (they
+/// were in the sandbox's own keyring): each account signs in again.
+pub fn migrate_from_flatpak() -> Result<Migration> {
+    if paths::in_flatpak() || std::env::var_os("DRIFTFOLDERSYNC_CONFIG_DIR").is_some() {
+        return Ok(Migration::NotNeeded);
+    }
+    let old_cfg = flatpak_root().join("config/driftfoldersync/config.toml");
+    let new_cfg = crate::config::Config::path();
+    if new_cfg.exists() || !old_cfg.exists() {
+        return Ok(Migration::NotNeeded);
+    }
+    if flatpak_running() {
+        return Ok(Migration::FlatpakRunning);
+    }
+    std::fs::create_dir_all(new_cfg.parent().unwrap())?;
+    let old_db = flatpak_root().join("data/driftfoldersync/state.db");
+    let new_db = paths::data_dir().join("state.db");
+    if old_db.exists() && !new_db.exists() {
+        std::fs::create_dir_all(paths::data_dir())?;
+        // A consistent copy, including anything still in the WAL.
+        let conn = rusqlite::Connection::open_with_flags(&old_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.execute("VACUUM INTO ?1", [new_db.to_string_lossy()])
+            .with_context(|| format!("copying {}", old_db.display()))?;
+    }
+    let tmp = new_cfg.with_extension("tmp");
+    std::fs::copy(&old_cfg, &tmp)?;
+    std::fs::rename(&tmp, &new_cfg)?;
+    std::fs::write(migrated_marker(), b"")?;
+    // The Flatpak's login item has the same file name as ours.
+    if crate::autostart::points_at_flatpak() {
+        crate::autostart::remove_entry();
+        if crate::config::Config::load().is_ok_and(|c| c.general.start_at_login) {
+            if let Ok(exe) = paths::self_exe() {
+                let _ = crate::autostart::write_entry(&exe);
+            }
+        }
+    }
+    info!("settings and sync state copied from the Flatpak version");
+    Ok(Migration::Done)
+}
+
+/// Run the migration at start-up; refuse to run alongside the Flatpak.
+pub fn startup_migration() -> Result<()> {
+    match migrate_from_flatpak() {
+        Ok(Migration::FlatpakRunning) => bail!(
+            "the Flatpak version of DriftFolderSync is still running. Quit it (tray icon → Quit), \
+             then start this version again; your settings will be carried over"
+        ),
+        Ok(_) => Ok(()),
+        Err(e) => {
+            warn!("could not copy settings from the Flatpak version: {e:#}");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exec_lines_point_at_the_appimage() {
+        let t = with_exec(DESKTOP_OPEN, Path::new("/home/a b/Applications/DriftFolderSync.AppImage"));
+        assert!(t.contains("Exec=\"/home/a b/Applications/DriftFolderSync.AppImage\" open %f\n"), "{t}");
+        assert!(t.contains("TryExec=\"/home/a b/Applications/DriftFolderSync.AppImage\"\n"));
+        assert_eq!(exec_quote(Path::new("/x/100%")), "\"/x/100%%\"");
+    }
+}
