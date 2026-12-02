@@ -163,6 +163,10 @@ async fn upload_download_and_symlinks() {
     assert_eq!(remote_content(&b.id), b"bravo");
     let l = remote_path(&h, "link.rclonelink").expect("symlink stored as .rclonelink");
     assert_eq!(remote_content(&l.id), b"docs/sub/b.txt");
+    // Sizes for the Overview page: a.txt (5) + b.txt (5) + link target (14).
+    let st = h.status.snapshot().into_iter().find(|p| p.name == h.name).unwrap();
+    assert_eq!((st.remote_files, st.remote_bytes), (3, 24));
+    assert_eq!((st.local_files, st.local_bytes), (3, 24));
 
     // Remote additions come down, including a native Google document.
     let docs = remote_path(&h, "docs").unwrap();
@@ -535,6 +539,12 @@ async fn files_on_demand_read_only() {
         .filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "fp"))
         .count();
     assert_eq!(cached, 2, "each opened file is cached once; unopened ones are not downloaded");
+
+    // Overview sizes: everything in the cloud, only what was opened locally.
+    sync(&h).await;
+    let st = h.status.snapshot().into_iter().find(|p| p.name == h.name).unwrap();
+    assert_eq!((st.remote_files, st.remote_bytes), (3, 5 + (3 << 20) + 16));
+    assert_eq!((st.local_files, st.local_bytes), (2, 5 + (3 << 20)));
 
     // File managers read the state from an extended attribute; freeing
     // space makes a file cloud-only again without touching the cloud.

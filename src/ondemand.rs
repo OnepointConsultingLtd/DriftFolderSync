@@ -690,15 +690,23 @@ pub async fn run(env: Env, mut cmd_rx: mpsc::UnboundedReceiver<Command>) {
     };
     let mut paused = env.cfg.paused;
     let report = |paused: bool| {
-        let (items, cached) = {
-            let tree = shared.tree.read().unwrap();
-            let n = tree.paths().count();
-            let c = std::fs::read_dir(&shared.cache).map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "fp")).count()).unwrap_or(0);
-            (n, c)
-        };
+        let (remote_files, remote_bytes) = shared.tree.read().unwrap().totals();
+        // Downloaded content: the cache's data files (not .fp/.part).
+        let (local_files, local_bytes) = std::fs::read_dir(&shared.cache)
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| e.path().extension().is_none())
+                    .filter_map(|e| e.metadata().ok())
+                    .fold((0u64, 0u64), |(n, b), m| (n + 1, b + m.len()))
+            })
+            .unwrap_or((0, 0));
         env.status.update(&name, |s| {
             s.state = if paused { State::Paused } else { State::Idle };
-            s.message = format!("Files on demand: {items} items in the cloud, {cached} downloaded");
+            s.message = "Files on demand: files are downloaded when you open them".into();
+            s.remote_files = remote_files;
+            s.remote_bytes = remote_bytes;
+            s.local_files = local_files;
+            s.local_bytes = local_bytes;
             s.last_sync = Some(chrono::Local::now().format("%H:%M:%S").to_string());
             s.cycles += 1;
         });

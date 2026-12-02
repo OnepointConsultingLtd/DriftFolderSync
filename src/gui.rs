@@ -39,6 +39,22 @@ fn unlines(s: &str) -> Vec<String> {
 
 // ---------------------------------------------------------------- conversions
 
+/// "12.3 GiB in 93,045 files"; empty until the first sync pass has counted.
+fn size_text(files: u64, bytes: u64, cycles: u64) -> String {
+    if cycles == 0 {
+        return String::new();
+    }
+    let mut digits = files.to_string();
+    let mut grouped = String::new();
+    while digits.len() > 3 {
+        let tail = digits.split_off(digits.len() - 3);
+        grouped = format!(",{tail}{grouped}");
+    }
+    let count = format!("{digits}{grouped}");
+    let unit = if files == 1 { "file" } else { "files" };
+    format!("{} in {count} {unit}", crate::util::human_bytes(bytes))
+}
+
 fn status_row(p: &PairStatus) -> FolderStatus {
     let kind = match p.state {
         State::Idle => 0,
@@ -65,6 +81,8 @@ fn status_row(p: &PairStatus) -> FolderStatus {
         downloaded: p.downloaded as i32,
         blocked_deletes: p.blocked_deletes as i32,
         storage: ss(&p.storage),
+        remote_size: ss(size_text(p.remote_files, p.remote_bytes, p.cycles)),
+        local_size: ss(size_text(p.local_files, p.local_bytes, p.cycles)),
         recent: model(p.recent.iter().map(ss).collect()),
         errors: model(p.errors.iter().map(ss).collect()),
     }
@@ -1479,6 +1497,8 @@ mod demo {
             downloaded: if kind == 2 { 0 } else { 57 },
             blocked_deletes: 0,
             storage: ss(if account == "work" { "41.2 GiB of 2.0 TiB used" } else { "3.8 GiB of 15.0 GiB used" }),
+            remote_size: ss(super::size_text(12_418, 7_916_000_000, 1)),
+            local_size: ss(super::size_text(12_418, 7_916_000_000, 1)),
             recent: model(vec![
                 ss("11:42 Uploaded: Reports/Q4 summary.xlsx (88.1 KiB)"),
                 ss("11:40 Downloaded: Meeting notes.md (2.1 KiB)"),

@@ -312,6 +312,21 @@ impl RemoteTree {
         out
     }
 
+    /// Number and total size of the files represented locally
+    /// (regular files and symlinks; folders and document links excluded).
+    pub fn totals(&self) -> (u64, u64) {
+        let (mut n, mut bytes) = (0, 0);
+        for (id, kind) in self.index.values() {
+            if matches!(kind, Kind::File | Kind::Symlink) {
+                if let Some(f) = self.items.get(id) {
+                    n += 1;
+                    bytes += f.size_u64();
+                }
+            }
+        }
+        (n, bytes)
+    }
+
     pub fn paths(&self) -> impl Iterator<Item = &String> {
         self.index.keys()
     }

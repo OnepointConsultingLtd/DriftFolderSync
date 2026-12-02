@@ -51,6 +51,16 @@ pub struct PairStatus {
     pub blocked_deletes: usize,
     /// Completed sync cycles (for tests and diagnostics).
     pub cycles: u64,
+    /// Files and bytes in the cloud folder (as synced).
+    #[serde(default)]
+    pub remote_files: u64,
+    #[serde(default)]
+    pub remote_bytes: u64,
+    /// Files and bytes stored on this computer.
+    #[serde(default)]
+    pub local_files: u64,
+    #[serde(default)]
+    pub local_bytes: u64,
     pub recent: VecDeque<String>,
     pub errors: VecDeque<String>,
 }

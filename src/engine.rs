@@ -905,10 +905,20 @@ impl Engine {
 
         let ops = std::mem::take(&mut self.tree.ops);
         self.env.db.apply(&name, &ops)?;
+        let (remote_files, remote_bytes) = self.tree.totals();
+        let (local_files, local_bytes) = self
+            .base
+            .values()
+            .filter(|e| matches!(e.kind, Kind::File | Kind::Symlink))
+            .fold((0u64, 0u64), |(n, b), e| (n + 1, b + e.size));
         self.env.status.update(&name, |s| {
             s.last_sync = Some(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
             s.pending = 0;
             s.cycles += 1;
+            s.remote_files = remote_files;
+            s.remote_bytes = remote_bytes;
+            s.local_files = local_files;
+            s.local_bytes = local_bytes;
         });
         Ok(deferred || more)
     }

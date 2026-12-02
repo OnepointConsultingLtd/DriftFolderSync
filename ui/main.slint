@@ -20,6 +20,8 @@ export struct FolderStatus {
     downloaded: int,
     blocked-deletes: int,
     storage: string,
+    remote-size: string,
+    local-size: string,
     recent: [string],
     errors: [string],
 }
@@ -208,6 +210,14 @@ component FolderCard inherits Card {
             Row {
                 Hint { text: "Sync frequency"; width: 130px; }
                 Text { text: st.interval; }
+            }
+            if st.remote-size != "": Row {
+                Hint { text: "In the cloud"; width: 130px; }
+                Text { text: st.remote-size; }
+            }
+            if st.local-size != "": Row {
+                Hint { text: "On this computer"; width: 130px; }
+                Text { text: st.local-size; }
             }
             Row {
                 Hint { text: "Last checked"; width: 130px; }
