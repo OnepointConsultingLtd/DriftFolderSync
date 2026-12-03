@@ -36,6 +36,9 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.8" date="2026-12-03">
+      <description><p>Files on demand: editing, uploads, and switching folders between a full copy and on demand (with a preview and undo on failure). New folders default to on demand. Folders can cover all shared drives, My Drive with shared drives, or items shared with you. Sharing and ownership window from the right-click menu. Pause and Stop act immediately during a sync. Tray icon fix.</p></description>
+    </release>
     <release version="0.1.7" date="2026-12-02">
       <description><p>Files on demand: file managers peeking at a file no longer download it; Dolphin, Files and Nemo icons update immediately; folders start in seconds from a saved listing. Clearer status and results in Preferences → File managers.</p></description>
     </release>
