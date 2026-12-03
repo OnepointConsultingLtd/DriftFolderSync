@@ -34,13 +34,21 @@ pub fn http_client(cfg: &Config) -> Result<reqwest::Client> {
 
 struct Running {
     tx: mpsc::UnboundedSender<Command>,
+    interrupt: Arc<Notify>,
     handle: JoinHandle<()>,
+}
+
+/// How to reach a running folder: its commands and its interrupt.
+#[derive(Clone)]
+pub struct PairHandle {
+    tx: mpsc::UnboundedSender<Command>,
+    interrupt: Arc<Notify>,
 }
 
 /// Shared control surface used by the IPC server and the tray.
 #[derive(Clone)]
 pub struct Controller {
-    pairs: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Command>>>>,
+    pairs: Arc<Mutex<HashMap<String, PairHandle>>>,
     pub status: StatusHub,
     pub quit: Arc<Notify>,
     pub reload: Arc<Notify>,
@@ -55,14 +63,14 @@ impl Controller {
         let m = self.pairs.lock().unwrap();
         match pair {
             Some(p) => match m.get(p) {
-                Some(tx) => {
-                    let _ = tx.send(mk());
+                Some(h) => {
+                    let _ = h.tx.send(mk());
                 }
                 None => bail!("no sync folder named '{p}'"),
             },
             None => {
-                for tx in m.values() {
-                    let _ = tx.send(mk());
+                for h in m.values() {
+                    let _ = h.tx.send(mk());
                 }
             }
         }
@@ -73,6 +81,15 @@ impl Controller {
     /// applies after a restart.
     pub fn pause(&self, pair: Option<&str>, paused: bool) -> Result<()> {
         self.send(pair, || Command::Pause(paused))?;
+        if paused {
+            // Act now, even in the middle of a long sync pass.
+            let m = self.pairs.lock().unwrap();
+            for (n, h) in m.iter() {
+                if pair.is_none_or(|p| p == n) {
+                    h.interrupt.notify_waiters();
+                }
+            }
+        }
         let names: Vec<String> = match pair {
             Some(p) => vec![p.to_string()],
             None => self.pairs.lock().unwrap().keys().cloned().collect(),
@@ -166,6 +183,7 @@ fn start_pairs(
             })
             .clone();
         let (tx, rx) = mpsc::unbounded_channel();
+        let interrupt = Arc::new(Notify::new());
         let env = Env {
             cfg: pair.clone(),
             email: acct.email.clone(),
@@ -174,6 +192,7 @@ fn start_pairs(
             status: status.clone(),
             notifier: notifier.clone(),
             max_transfers: cfg.general.max_concurrent_transfers,
+            interrupt: interrupt.clone(),
         };
         info!(pair = %pair.name, local = %pair.local.display(), remote = %pair.remote, "starting");
         let handle = if pair.files_on_demand {
@@ -181,7 +200,7 @@ fn start_pairs(
         } else {
             tokio::spawn(engine::run(env, rx))
         };
-        out.insert(pair.name.clone(), Running { tx, handle });
+        out.insert(pair.name.clone(), Running { tx, interrupt, handle });
     }
     out
 }
@@ -189,6 +208,7 @@ fn start_pairs(
 async fn stop_pairs(running: HashMap<String, Running>, status: &StatusHub) {
     for (name, r) in running {
         let _ = r.tx.send(Command::Shutdown);
+        r.interrupt.notify_waiters();
         match tokio::time::timeout(Duration::from_secs(20), r.handle).await {
             Ok(_) => {}
             Err(_) => warn!(pair = %name, "did not stop in time"),
@@ -217,7 +237,7 @@ pub async fn run(no_tray: bool) -> Result<()> {
     let mut running = start_pairs(&cfg, &http, &db, &status, &bandwidth);
 
     let ctl = Controller {
-        pairs: Arc::new(Mutex::new(running.iter().map(|(k, v)| (k.clone(), v.tx.clone())).collect())),
+        pairs: Arc::new(Mutex::new(running.iter().map(|(k, v)| (k.clone(), PairHandle { tx: v.tx.clone(), interrupt: v.interrupt.clone() })).collect())),
         status: status.clone(),
         quit: Arc::new(Notify::new()),
         reload: Arc::new(Notify::new()),
@@ -298,7 +318,7 @@ pub async fn run(no_tray: bool) -> Result<()> {
                 }
                 http = http_client(&cfg)?;
                 running = start_pairs(&cfg, &http, &db, &status, &bandwidth);
-                *ctl.pairs.lock().unwrap() = running.iter().map(|(k, v)| (k.clone(), v.tx.clone())).collect();
+                *ctl.pairs.lock().unwrap() = running.iter().map(|(k, v)| (k.clone(), PairHandle { tx: v.tx.clone(), interrupt: v.interrupt.clone() })).collect();
             }
             _ = ctl.reload.notified() => {
                 match Config::load() {
@@ -310,7 +330,7 @@ pub async fn run(no_tray: bool) -> Result<()> {
                         http = http_client(&cfg)?;
                         running = start_pairs(&cfg, &http, &db, &status, &bandwidth);
                         *ctl.pairs.lock().unwrap() =
-                            running.iter().map(|(k, v)| (k.clone(), v.tx.clone())).collect();
+                            running.iter().map(|(k, v)| (k.clone(), PairHandle { tx: v.tx.clone(), interrupt: v.interrupt.clone() })).collect();
                     }
                     Err(e) => error!("not reloading, configuration is invalid: {e:#}"),
                 }

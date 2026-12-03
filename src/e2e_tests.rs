@@ -19,6 +19,7 @@ use crate::testsupport::{fake, ROOT};
 
 struct H {
     pair: SyncPair,
+    interrupt: Arc<tokio::sync::Notify>,
     dir: tempfile::TempDir,
     name: String,
     folder: String,
@@ -61,6 +62,7 @@ async fn start_pair(dir: tempfile::TempDir, name: String, folder: String, pair: 
         requests_per_second: 0.0,
         request_burst: 1,
     };
+    let interrupt = Arc::new(tokio::sync::Notify::new());
     let http = reqwest::Client::new();
     let tokens = Arc::new(TokenProvider::new(acct.clone(), http.clone()));
     let drive = Arc::new(DriveClient::new(http, tokens, TokenBucket::new(0.0, 1.0), Bandwidth::new(0, 0)));
@@ -75,6 +77,7 @@ async fn start_pair(dir: tempfile::TempDir, name: String, folder: String, pair: 
         status: status.clone(),
         notifier: Notifier::new(false),
         max_transfers: 3,
+        interrupt: interrupt.clone(),
     };
     let saved_pair = env.cfg.clone();
     let (tx, rx) = mpsc::unbounded_channel();
@@ -83,7 +86,7 @@ async fn start_pair(dir: tempfile::TempDir, name: String, folder: String, pair: 
     } else {
         tokio::spawn(engine::run(env, rx))
     };
-    let h = H { dir, name, folder, tx, status, task, pair: saved_pair };
+    let h = H { dir, name, folder, tx, status, task, pair: saved_pair, interrupt };
     wait_idle(&h, 0).await;
     h
 }
@@ -844,5 +847,42 @@ async fn switching_between_full_copy_and_on_demand() {
     assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "alpha", "downloaded again");
     assert_eq!(uploads(&a_id), uploads_before, "nothing re-uploaded");
     assert_eq!(remote_content(&a_id), b"alpha");
+    h.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pause_stops_a_long_sync_at_once() {
+    let h = setup(|_| {}).await;
+    // Twenty slow downloads: the pass would take several seconds.
+    {
+        let mut s = fake().state.lock().unwrap();
+        for i in 0..20 {
+            let id = s.add(&h.folder, &format!("f{i}.bin"), "application/octet-stream", b"data", None);
+            s.slow.insert(id, Duration::from_millis(700));
+        }
+    }
+    let (c, _) = cycles(&h);
+    h.tx.send(Command::SyncNow).unwrap();
+    tokio::time::sleep(Duration::from_millis(900)).await;
+
+    // Pause the way the service does: the command, plus the interrupt.
+    let t = std::time::Instant::now();
+    h.tx.send(Command::Pause(true)).unwrap();
+    h.interrupt.notify_waiters();
+    eventually("paused", || {
+        h.status.snapshot().iter().any(|p| p.name == h.name && p.state == State::Paused)
+    })
+    .await;
+    assert!(t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
+    let have = |h: &H| (0..20).filter(|i| local(h, &format!("f{i}.bin")).exists()).count();
+    let n = have(&h);
+    assert!(n < 20, "the pass was stopped before finishing ({n} of 20)");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(have(&h), n, "nothing more downloads while paused");
+
+    // Resuming finishes the job.
+    h.tx.send(Command::Pause(false)).unwrap();
+    wait_idle(&h, c).await;
+    eventually("all downloaded after resuming", || have(&h) == 20).await;
     h.task.abort();
 }

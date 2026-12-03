@@ -1279,7 +1279,19 @@ pub async fn run(env: Env, mut cmd_rx: mpsc::UnboundedReceiver<Command>) {
     });
     let mut attempt = 0u32;
     let (shared, session, drive_id, mut token, upload_rx) = loop {
-        match start(&env).await {
+        let interrupt = env.interrupt.clone();
+        let started = tokio::select! {
+            r = start(&env) => Some(r),
+            _ = interrupt.notified() => None,
+        };
+        let Some(started) = started else {
+            // Paused or stopped during the first listing.
+            if crate::engine::wait_until_resumed(&env, &mut cmd_rx).await {
+                continue;
+            }
+            return;
+        };
+        match started {
             Ok(x) => break x,
             Err(e) => {
                 let (state, wait) = crate::engine::classify(&e, attempt);

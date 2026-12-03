@@ -40,6 +40,9 @@ pub struct Env {
     pub status: StatusHub,
     pub notifier: Notifier,
     pub max_transfers: usize,
+    /// Woken by Pause and Stop so they take effect at once, even in the
+    /// middle of a long sync pass or the initial listing.
+    pub interrupt: Arc<tokio::sync::Notify>,
 }
 
 struct Engine {
@@ -83,7 +86,19 @@ pub async fn run(
 
     let mut attempt = 0u32;
     let mut engine = loop {
-        match Engine::init(env.clone()).await {
+        let interrupt = env.interrupt.clone();
+        let started = tokio::select! {
+            r = Engine::init(env.clone()) => Some(r),
+            _ = interrupt.notified() => None,
+        };
+        let Some(started) = started else {
+            // Paused or stopped while starting (e.g. during the first listing).
+            match wait_until_resumed(&env, &mut cmd_rx).await {
+                true => continue,
+                false => return,
+            }
+        };
+        match started {
             Ok(e) => break e,
             Err(e) => {
                 let (state, wait) = classify(&e, attempt);
@@ -107,6 +122,33 @@ pub async fn run(
         }
     };
     engine.main_loop(cmd_rx).await;
+}
+
+/// After an interrupted start: wait for Resume (true) or Stop (false).
+pub(crate) async fn wait_until_resumed(env: &Env, cmd_rx: &mut mpsc::UnboundedReceiver<Command>) -> bool {
+    let mut paused = false;
+    loop {
+        match cmd_rx.try_recv() {
+            Ok(Command::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => return false,
+            Ok(Command::Pause(p)) => paused = p,
+            Ok(_) => {}
+            Err(mpsc::error::TryRecvError::Empty) => break,
+        }
+    }
+    if !paused {
+        return true;
+    }
+    env.status.update(&env.cfg.name, |s| {
+        s.state = State::Paused;
+        s.message = String::new();
+    });
+    loop {
+        match cmd_rx.recv().await {
+            None | Some(Command::Shutdown) => return false,
+            Some(Command::Pause(false)) => return true,
+            _ => {}
+        }
+    }
 }
 
 pub(crate) fn classify(e: &anyhow::Error, attempt: u32) -> (State, Duration) {
@@ -460,7 +502,21 @@ impl Engine {
             flush_at = None;
             first_event_at = None;
 
-            match self.cycle(poll_remote).await {
+            let interrupt = self.env.interrupt.clone();
+            let outcome = tokio::select! {
+                r = self.cycle(poll_remote) => Some(r),
+                _ = interrupt.notified() => None,
+            };
+            let Some(outcome) = outcome else {
+                // Stopped mid-pass: transfers in flight were cancelled. What was
+                // done is found again by a full comparison next time.
+                info!(pair = %self.name(), "sync pass interrupted");
+                self.full_pending = true;
+                self.reindex();
+                self.set_idle_state();
+                continue;
+            };
+            match outcome {
                 Ok(more) => {
                     failures = 0;
                     backoff_until = None;

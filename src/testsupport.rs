@@ -22,6 +22,9 @@ pub struct FakeState {
     /// Count of content uploads per file id (for assertions).
     pub uploads: HashMap<String, u32>,
     pub downloads: u32,
+    /// Downloads of these file IDs take this long (without stalling the
+    /// server for other tests).
+    pub slow: HashMap<String, std::time::Duration>,
 }
 
 impl FakeState {
@@ -235,6 +238,16 @@ async fn serve_conn(sock: tokio::net::TcpStream, st: Arc<Mutex<FakeState>>) -> s
             headers,
             body,
         };
+        let delay = {
+            let s = st.lock().unwrap();
+            req.path
+                .strip_prefix("/drive/v3/files/")
+                .filter(|_| req.query.get("alt").map(|a| a.as_str()) == Some("media"))
+                .and_then(|id| s.slow.get(id).copied())
+        };
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
         let (status, extra, body) = handle(&st, req);
         let reason = match status {
             200 => "OK",
