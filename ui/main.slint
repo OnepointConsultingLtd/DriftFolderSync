@@ -57,6 +57,7 @@ export struct FolderConfig {
     include-folders: string,
     acknowledge-abuse: bool,
     paused: bool,
+    on-demand: bool,
 }
 
 export struct AccountRow {
@@ -415,6 +416,17 @@ component FoldersPage inherits HorizontalBox {
                         }
                     }
                     Field {
+                        label: "Files on demand";
+                        hint: current.is-new
+                            ? (current.on-demand
+                                ? "Shows the whole cloud folder but downloads a file only when it's opened. Read-only for now (editing is coming); the folder on this computer must be empty."
+                                : "Off: everything is copied to this computer and kept in sync both ways.")
+                            : (current.on-demand
+                                ? "This folder downloads files when they're opened (read-only for now)."
+                                : "Everything is kept on this computer.") + " Switching an existing folder comes with editing support.";
+                        Switch { checked <=> current.on-demand; enabled: current.is-new; }
+                    }
+                    if !current.on-demand: Field {
                         label: "Direction";
                         ComboBox {
                             model: ["Two-way (mirror)", "Upload only (backup)", "Download only"];

@@ -148,6 +148,7 @@ fn folder_row(p: &SyncPair) -> FolderConfig {
         include_folders: lines(&p.include_folders),
         acknowledge_abuse: p.acknowledge_abuse,
         paused: p.paused,
+        on_demand: p.files_on_demand,
     }
 }
 
@@ -200,6 +201,7 @@ fn pair_from_row(f: &FolderConfig) -> Result<SyncPair> {
     p.include_folders = unlines(&f.include_folders).into_iter().map(|s| s.trim_matches('/').to_string()).collect();
     p.acknowledge_abuse = f.acknowledge_abuse;
     p.paused = f.paused;
+    p.files_on_demand = f.on_demand;
     Ok(p)
 }
 
@@ -883,6 +885,13 @@ fn wire(app: &Rc<App>, ui: &MainWindow) {
                 if f.is_new {
                     if Config::load()?.pair(&p.name).is_some() {
                         bail!("there is already a folder called “{}”", p.name);
+                    }
+                    if p.files_on_demand && std::fs::read_dir(&p.local).is_ok_and(|mut d| d.next().is_some()) {
+                        bail!(
+                            "files on demand needs an empty folder on this computer, and {} isn't empty. Choose a new \
+                             or empty folder (switching an existing folder comes with editing support).",
+                            p.local.display()
+                        );
                     }
                     config::append_table("sync", &p)
                 } else {
