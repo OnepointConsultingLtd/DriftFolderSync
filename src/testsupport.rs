@@ -29,6 +29,8 @@ pub struct FakeState {
     pub drives: Vec<(String, String)>,
     /// Files and folders other people have shared with this account.
     pub shared_with_me: std::collections::HashSet<String>,
+    /// Sharing: permissions per file (an owner is implied).
+    pub perms: HashMap<String, Vec<serde_json::Value>>,
 }
 
 impl FakeState {
@@ -402,6 +404,43 @@ fn handle(st: &Arc<Mutex<FakeState>>, req: Req) -> (u16, Vec<(String, String)>, 
         let id = s.add(&parent, v["name"].as_str().unwrap(), v["mimeType"].as_str().unwrap_or(""), b"", None);
         return json(serde_json::to_value(&s.files[&id].0).unwrap());
     }
+    if let Some((fid, rest)) = p.strip_prefix("/drive/v3/files/").and_then(|r| r.split_once("/permissions")) {
+        let fid = fid.to_string();
+        let list = s.perms.entry(fid).or_insert_with(|| {
+            vec![serde_json::json!({"id": "owner", "type": "user", "role": "owner", "emailAddress": "test@example.com", "displayName": "Test"})]
+        });
+        let pid = rest.trim_start_matches('/').to_string();
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        return match m {
+            "GET" => json(serde_json::json!({ "permissions": list })),
+            "POST" => {
+                let mut v = body.clone();
+                v["id"] = serde_json::json!(format!("perm{}", list.len()));
+                list.push(v.clone());
+                json(v)
+            }
+            "PATCH" => {
+                if let Some(v) = list.iter_mut().find(|v| v["id"] == pid.as_str()) {
+                    for (k, val) in body.as_object().cloned().unwrap_or_default() {
+                        v[k] = val;
+                    }
+                }
+                if req.query.get("transferOwnership").map(|t| t.as_str()) == Some("true") {
+                    for v in list.iter_mut() {
+                        if v["id"] == "owner" {
+                            v["role"] = serde_json::json!("writer");
+                        }
+                    }
+                }
+                json(serde_json::json!({}))
+            }
+            "DELETE" => {
+                list.retain(|v| v["id"] != pid.as_str());
+                (204, vec![], vec![])
+            }
+            _ => not_found(),
+        };
+    }
     if let Some(id) = p.strip_prefix("/drive/v3/files/") {
         let id = if id == "root" { ROOT } else { id };
         if !s.files.contains_key(id) {
@@ -413,7 +452,10 @@ fn handle(st: &Arc<Mutex<FakeState>>, req: Req) -> (u16, Vec<(String, String)>, 
             return (200, vec![], s.files[&id].1.clone());
         }
         if m == "GET" {
-            return json(serde_json::to_value(&s.files[&id].0).unwrap());
+            let mut v = serde_json::to_value(&s.files[&id].0).unwrap();
+            v["owners"] = serde_json::json!([{"displayName": "Test", "emailAddress": "test@example.com"}]);
+            v["capabilities"] = serde_json::json!({"canShare": true});
+            return json(v);
         }
         if m == "PATCH" {
             let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();

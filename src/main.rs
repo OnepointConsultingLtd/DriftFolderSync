@@ -36,6 +36,8 @@ mod reconcile;
 mod scopes;
 mod secrets;
 mod setup;
+mod share_gui;
+mod sharing;
 mod status;
 mod tray;
 mod tree;
@@ -128,6 +130,13 @@ enum Cmd {
     /// Files-on-demand folders: state of files, download, free up space.
     #[command(subcommand)]
     Files(FilesCmd),
+    /// Sharing and ownership of a file or folder in a synced folder.
+    Share {
+        path: PathBuf,
+        /// Print instead of opening a window.
+        #[arg(long)]
+        list: bool,
+    },
     /// Cloud/downloaded icons and actions in Dolphin, Nautilus and Nemo.
     Integration {
         #[arg(value_parser = ["status", "install", "remove"], default_value = "status")]
@@ -279,6 +288,22 @@ fn main() {
     let result = match cmd {
         // The window must own the main thread; async work runs on the runtime.
         Cmd::Gui => gui::run(rt.handle().clone()),
+        Cmd::Share { path, list: false } => {
+            let r = share_gui::run(rt.handle().clone(), &path);
+            if let Err(e) = &r {
+                // Usually started from a file manager: no terminal to print to.
+                use std::io::IsTerminal;
+                if !std::io::stderr().is_terminal() {
+                    let _ = notify_rust::Notification::new()
+                        .appname(paths::APP_NAME)
+                        .summary("DriftFolderSync: sharing")
+                        .body(&format!("{e:#}"))
+                        .icon(paths::APP_ID)
+                        .show();
+                }
+            }
+            r
+        }
         cmd => rt.block_on(run(cmd)),
     };
     if let Err(e) = result {
@@ -398,6 +423,12 @@ async fn run(cmd: Cmd) -> Result<()> {
         }
         Cmd::Account(a) => account_cmd(a).await,
         Cmd::Folder(f) => folder_cmd(f).await,
+        Cmd::Share { path, list: _ } => {
+            let t = sharing::resolve(&path)?;
+            let drive = sharing::client(&t.account)?;
+            println!("{}", sharing::describe(&sharing::load(&drive, &t.id).await?));
+            Ok(())
+        }
         Cmd::Files(cmd) => {
             // Run from a file-manager menu there is no terminal: report by notification.
             use std::io::IsTerminal;

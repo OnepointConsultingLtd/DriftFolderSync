@@ -116,6 +116,17 @@ impl Db {
         Ok(m)
     }
 
+    /// The Drive ID synced at `path`, if any.
+    pub fn remote_id_at(&self, pair: &str, path: &str) -> Result<Option<String>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare("SELECT remote_id FROM entries WHERE pair = ?1 AND path = ?2")?;
+        let mut rows = st.query(params![pair, path])?;
+        Ok(match rows.next()? {
+            Some(r) => Some(r.get(0)?),
+            None => None,
+        })
+    }
+
     pub fn load_remote(&self, pair: &str) -> Result<Vec<DriveFile>> {
         let c = self.conn.lock().unwrap();
         let mut st = c.prepare("SELECT json FROM remote WHERE pair = ?1")?;

@@ -286,6 +286,20 @@ Set up** adds status icons and right-click actions:
 Everything is installed into your home folder; nothing needs `sudo`.
 From a terminal: `driftfoldersync integration install`.
 
+## Sharing and ownership
+
+Right-click a file or folder in any DriftFolderSync folder (Dolphin: the
+DriftFolderSync submenu; Files and Nemo: the menu itself) and choose
+**Sharing and ownership…**, or run `driftfoldersync share <path>`. The window
+shows the owner (or the shared drive), everyone with access and their role
+(access that comes from a parent folder or shared drive is marked), and
+general access. You can share with someone (optionally e-mailing them),
+change or remove access, set general access to restricted, anyone in your
+organisation or anyone with the link, and make someone else the owner:
+within one organisation that happens at once; otherwise Google asks them
+to accept. **Open in Google Drive** and **Copy link** are there too.
+`driftfoldersync share <path> --list` prints the same in a terminal.
+
 ## Sync frequency and batching
 
 Each folder has a `sync_interval`:
@@ -362,6 +376,7 @@ driftfoldersync autostart on|off
 driftfoldersync reload | quit | config-path
 driftfoldersync install | uninstall [--purge] | update [--check]
 driftfoldersync files status|download|free <files…>   files-on-demand folders
+driftfoldersync share <path> [--list]               sharing and ownership
 driftfoldersync integration [status|install|remove]  file-manager icons and actions
 ```
 

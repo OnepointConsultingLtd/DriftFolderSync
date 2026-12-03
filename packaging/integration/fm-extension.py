@@ -7,6 +7,10 @@
 
 import os
 import subprocess
+try:
+    import tomllib
+except ImportError:  # Python < 3.11
+    tomllib = None
 
 import gi
 
@@ -30,6 +34,28 @@ def _mounts():
     except OSError:
         pass
     return out
+
+
+_SYNCED = {"mtime": None, "roots": []}
+
+
+def _synced_roots():
+    """The folders DriftFolderSync syncs (full copy or on demand)."""
+    cfg = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                       "driftfoldersync", "config.toml")
+    try:
+        mtime = os.stat(cfg).st_mtime
+    except OSError:
+        return []
+    if _SYNCED["mtime"] != mtime and tomllib is not None:
+        try:
+            with open(cfg, "rb") as f:
+                data = tomllib.load(f)
+            _SYNCED["roots"] = [s.get("local", "") for s in data.get("sync", []) if s.get("local")]
+            _SYNCED["mtime"] = mtime
+        except (OSError, ValueError):
+            pass
+    return _SYNCED["roots"]
 
 
 def _path(info):
@@ -83,13 +109,19 @@ class DriftFolderSyncExtension(GObject.GObject, __FM__.InfoProvider, __FM__.Menu
     def get_file_items(self, *args):
         # Nautilus 43+: (files); Nautilus 3.x and Nemo: (window, files).
         files = args[-1]
+        items = []
+        if len(files) == 1:
+            p = _path(files[0])
+            if p and _inside(p, _synced_roots()):
+                item = __FM__.MenuItem(name="DriftFolderSync::share", label="Sharing and ownership…", icon="folder-public")
+                item.connect("activate", self._share, p)
+                items.append(item)
         mounts = _mounts()
         picked = [(f, p) for f in files for p in [_path(f)] if p and _inside(p, mounts)]
         if not picked:
-            return []
+            return items
         states = {_state(p) for _, p in picked}
         folders = any(f.is_directory() for f, _ in picked)
-        items = []
         if folders or "cloud" in states:
             item = __FM__.MenuItem(name="DriftFolderSync::download", label="Download now", icon="driftfoldersync-local")
             item.connect("activate", self._run, "download", picked)
@@ -99,6 +131,9 @@ class DriftFolderSyncExtension(GObject.GObject, __FM__.InfoProvider, __FM__.Menu
             item.connect("activate", self._run, "free", picked)
             items.append(item)
         return items
+
+    def _share(self, _item, path):
+        subprocess.Popen([COMMAND, "share", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def _run(self, _item, action, picked):
         proc = subprocess.Popen([COMMAND, "files", action] + [p for _, p in picked],

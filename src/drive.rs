@@ -114,6 +114,82 @@ struct ChangeList {
     new_start_page_token: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Person {
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub email_address: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharingInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub owners: Vec<Person>,
+    #[serde(default)]
+    pub drive_id: Option<String>,
+    #[serde(default)]
+    pub web_view_link: Option<String>,
+    #[serde(default)]
+    pub capabilities: Option<Capabilities>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Capabilities {
+    #[serde(default)]
+    pub can_share: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionDetail {
+    #[serde(default)]
+    pub inherited: bool,
+    #[serde(default)]
+    pub inherited_from: Option<String>,
+    #[serde(default)]
+    pub role: String,
+}
+
+/// Someone's (or everyone's) access to a file.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Permission {
+    pub id: String,
+    /// user, group, domain or anyone.
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    /// owner, organizer, fileOrganizer, writer, commenter or reader.
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub email_address: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub pending_owner: bool,
+    #[serde(default)]
+    pub permission_details: Vec<PermissionDetail>,
+}
+
+impl Permission {
+    /// Access that comes from a parent folder or the shared drive, which
+    /// can't be changed on this item.
+    pub fn inherited(&self) -> bool {
+        !self.permission_details.is_empty() && self.permission_details.iter().all(|d| d.inherited)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct About {
@@ -644,6 +720,109 @@ impl DriveClient {
             })
             .await?;
         Ok(r.json().await?)
+    }
+
+    // ---- sharing
+
+    /// Details shown in the sharing window.
+    pub async fn sharing_info(&self, id: &str) -> Result<SharingInfo> {
+        let r = self
+            .execute(|c| {
+                c.get(format!("{}/files/{id}", api())).query(&[
+                    ("fields", "id,name,mimeType,owners(displayName,emailAddress),driveId,webViewLink,capabilities(canShare)"),
+                    ("supportsAllDrives", "true"),
+                ])
+            })
+            .await?;
+        Ok(r.json().await?)
+    }
+
+    pub async fn permissions(&self, id: &str) -> Result<Vec<Permission>> {
+        let r = self
+            .execute(|c| {
+                c.get(format!("{}/files/{id}/permissions", api())).query(&[
+                    (
+                        "fields",
+                        "permissions(id,type,role,emailAddress,displayName,domain,pendingOwner,permissionDetails(inherited,inheritedFrom,role))",
+                    ),
+                    ("supportsAllDrives", "true"),
+                ])
+            })
+            .await?;
+        #[derive(Deserialize)]
+        struct L {
+            #[serde(default)]
+            permissions: Vec<Permission>,
+        }
+        Ok(r.json::<L>().await?.permissions)
+    }
+
+    /// Give `who` (an e-mail address, a domain, or "anyone") a role.
+    pub async fn add_permission(&self, id: &str, kind: &str, who: &str, role: &str, notify: bool) -> Result<Permission> {
+        let mut body = json!({"type": kind, "role": role});
+        match kind {
+            "user" | "group" => body["emailAddress"] = json!(who),
+            "domain" => body["domain"] = json!(who),
+            _ => {}
+        }
+        let notify = if notify { "true" } else { "false" };
+        let r = self
+            .execute(|c| {
+                let mut q = c
+                    .post(format!("{}/files/{id}/permissions", api()))
+                    .query(&[("supportsAllDrives", "true"), ("fields", "id,type,role,emailAddress,displayName,domain")]);
+                if kind == "user" || kind == "group" {
+                    q = q.query(&[("sendNotificationEmail", notify)]);
+                }
+                q.json(&body)
+            })
+            .await?;
+        Ok(r.json().await?)
+    }
+
+    pub async fn set_role(&self, id: &str, perm: &str, role: &str) -> Result<()> {
+        let body = json!({"role": role});
+        self.execute(|c| {
+            c.patch(format!("{}/files/{id}/permissions/{perm}", api()))
+                .query(&[("supportsAllDrives", "true")])
+                .json(&body)
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Make the holder of `perm` the owner. Within one organisation this
+    /// happens at once; otherwise Google asks them to accept (they become a
+    /// pending owner). Returns true if it happened at once.
+    pub async fn transfer_ownership(&self, id: &str, perm: &str) -> Result<bool> {
+        let body = json!({"role": "owner"});
+        let direct = self
+            .execute(|c| {
+                c.patch(format!("{}/files/{id}/permissions/{perm}", api()))
+                    .query(&[("transferOwnership", "true"), ("supportsAllDrives", "true")])
+                    .json(&body)
+            })
+            .await;
+        match direct {
+            Ok(_) => Ok(true),
+            Err(e) if api_error(&e).is_some_and(|a| a.status == 400 || a.status == 403) => {
+                let body = json!({"role": "writer", "pendingOwner": true});
+                self.execute(|c| {
+                    c.patch(format!("{}/files/{id}/permissions/{perm}", api()))
+                        .query(&[("supportsAllDrives", "true")])
+                        .json(&body)
+                })
+                .await?;
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn remove_permission(&self, id: &str, perm: &str) -> Result<()> {
+        self.execute(|c| c.delete(format!("{}/files/{id}/permissions/{perm}", api())).query(&[("supportsAllDrives", "true")]))
+            .await?;
+        Ok(())
     }
 
     pub async fn trash(&self, id: &str) -> Result<()> {

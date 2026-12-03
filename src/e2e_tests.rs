@@ -1022,3 +1022,65 @@ async fn everything_layout() {
     assert_eq!((swm.name.as_str(), swm.scope), ("All › Shared with me", Scope::SharedWithMe));
     assert_eq!(swm.local, dir.path().join("Shared with me"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sharing_and_ownership() {
+    // A full-copy folder: the Drive ID comes from the sync records.
+    let h = setup(|_| {}).await;
+    std::fs::create_dir_all(local(&h, "docs")).unwrap();
+    std::fs::write(local(&h, "docs/plan.txt"), "plan").unwrap();
+    sync(&h).await;
+    let plan = remote_path(&h, "docs/plan.txt").unwrap();
+    let cfg = crate::config::Config {
+        accounts: vec![Account {
+            name: h.pair.account.clone(),
+            email: String::new(),
+            client_id: "x".into(),
+            client_secret: String::new(),
+            requests_per_second: 0.0,
+            request_burst: 1,
+        }],
+        pairs: vec![h.pair.clone()],
+        ..Default::default()
+    };
+    let db = Db::open(&crate::paths::data_dir().join(format!("{}.db", h.name))).unwrap();
+    let t = crate::sharing::resolve_in(&cfg, &db, &local(&h, "docs/plan.txt")).unwrap();
+    assert_eq!(t.id, plan.id);
+    let folder = crate::sharing::resolve_in(&cfg, &db, &local(&h, "docs")).unwrap();
+    assert_eq!(folder.id, remote_path(&h, "docs").unwrap().id, "folders too");
+    assert!(crate::sharing::resolve_in(&cfg, &db, std::path::Path::new("/etc/hosts")).is_err());
+
+    // Looking and changing.
+    let drive = test_drive_client(&h.pair.account);
+    let v = crate::sharing::load(&drive, &plan.id).await.unwrap();
+    assert_eq!(v.people.len(), 1, "just the owner");
+    assert!(v.link.is_none());
+    let bob = drive.add_permission(&plan.id, "user", "bob@example.com", "reader", false).await.unwrap();
+    drive.set_role(&plan.id, &bob.id, "writer").await.unwrap();
+    drive.add_permission(&plan.id, "anyone", "", "reader", false).await.unwrap();
+    let v = crate::sharing::load(&drive, &plan.id).await.unwrap();
+    let text = crate::sharing::describe(&v);
+    assert!(text.contains("Owner: Test <test@example.com>"), "{text}");
+    assert!(text.contains("Editor") && text.contains("bob@example.com"), "{text}");
+    assert!(text.contains("General access: anyone with the link (Viewer)"), "{text}");
+    assert!(drive.transfer_ownership(&plan.id, &bob.id).await.unwrap(), "same organisation: immediate");
+    drive.remove_permission(&plan.id, &v.link.as_ref().unwrap().id).await.unwrap();
+    assert!(crate::sharing::load(&drive, &plan.id).await.unwrap().link.is_none());
+    h.task.abort();
+
+    // An on-demand folder reports the Drive ID itself.
+    if fuse_available() {
+        let h = setup_with(
+            |p| p.files_on_demand = true,
+            |_, folder| {
+                fake().state.lock().unwrap().add(folder, "od.txt", "text/plain", b"x", None);
+            },
+        )
+        .await;
+        let cfg = crate::config::Config { accounts: cfg.accounts.clone(), pairs: vec![h.pair.clone()], ..Default::default() };
+        let t = crate::sharing::resolve_in(&cfg, &db, &local(&h, "od.txt")).unwrap();
+        assert_eq!(t.id, remote_path(&h, "od.txt").unwrap().id);
+        h.tx.send(Command::Shutdown).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(10), h.task).await;
+    }
+}

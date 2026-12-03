@@ -4,7 +4,7 @@ MimeType=all/all;
 X-KDE-Protocols=file
 X-KDE-Submenu=DriftFolderSync
 Icon=io.github.OnepointConsultingLtd.DriftFolderSync
-Actions=download;free;
+Actions=download;free;share;
 
 [Desktop Action download]
 Name=Download now
@@ -15,3 +15,8 @@ Exec=__COMMAND__ files download %F
 Name=Free up space
 Icon=driftfoldersync-cloud
 Exec=__COMMAND__ files free %F
+
+[Desktop Action share]
+Name=Sharing and ownership…
+Icon=folder-public
+Exec=__COMMAND__ share %f

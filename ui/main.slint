@@ -1283,3 +1283,128 @@ export component MainWindow inherits Window {
         cancel => { root.tree-cancel(); }
     }
 }
+
+// ---------------------------------------------------------------- Sharing window
+
+export struct ShareRow {
+    id: string,
+    name: string,
+    email: string,
+    // 0 viewer, 1 commenter, 2 editor; -1 = another role, shown as text
+    role: int,
+    role-label: string,
+    editable: bool,
+    can-own: bool,
+    note: string,
+}
+
+export component ShareWindow inherits Window {
+    title: "Sharing and ownership — " + item-name;
+    icon: @image-url("../data/icons/io.github.OnepointConsultingLtd.DriftFolderSync.svg");
+    preferred-width: 620px;
+    preferred-height: 560px;
+    in property <string> item-name;
+    in property <string> owner-text;
+    in property <[ShareRow]> people;
+    in property <bool> can-share;
+    in property <string> domain;
+    in-out property <int> link-mode;   // 0 restricted, 1 organisation, 2 anyone with the link
+    in-out property <int> link-role;   // 0 viewer, 1 commenter, 2 editor
+    in property <bool> busy;
+    in property <string> message;
+    in property <bool> message-error;
+    in-out property <string> new-email;
+    in-out property <int> new-role: 0;
+    in-out property <bool> notify: true;
+    callback add(string, int, bool);
+    callback set-role(string, int);
+    callback remove(string);
+    callback make-owner(string);
+    callback set-link(int, int);
+    callback open-drive();
+    callback copy-link();
+    callback close-window();
+
+    VerticalBox {
+        Text { text: item-name; font-size: 18px; font-weight: 600; overflow: elide; }
+        Hint { text: owner-text; }
+        if busy: HorizontalLayout {
+            spacing: 8px;
+            Spinner { indeterminate: true; width: 18px; height: 18px; }
+            Text { text: "Talking to Google Drive…"; vertical-alignment: center; }
+        }
+        GroupBox {
+            title: "People with access";
+            vertical-stretch: 1;
+            ScrollView {
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 6px;
+                    for p in people: HorizontalLayout {
+                        spacing: 8px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            Text { text: p.name == "" ? p.email : p.name; overflow: elide; }
+                            Hint { text: p.email + (p.note == "" ? "" : "  ·  " + p.note); }
+                        }
+                        if p.editable && p.role >= 0: ComboBox {
+                            width: 130px;
+                            model: ["Viewer", "Commenter", "Editor"];
+                            current-index: p.role;
+                            selected => { root.set-role(p.id, self.current-index); }
+                        }
+                        if !p.editable || p.role < 0: Text { text: p.role-label; vertical-alignment: center; width: 130px; }
+                        if p.can-own && !busy: Button { text: "Make owner"; clicked => { root.make-owner(p.id); } }
+                        if p.editable && !busy: Button { text: "Remove"; clicked => { root.remove(p.id); } }
+                    }
+                }
+            }
+        }
+        if can-share: GroupBox {
+            title: "Add people";
+            HorizontalLayout {
+                spacing: 6px;
+                LineEdit { text <=> new-email; placeholder-text: "name@example.com"; horizontal-stretch: 1; }
+                ComboBox { width: 130px; model: ["Viewer", "Commenter", "Editor"]; current-index <=> new-role; }
+                CheckBox { text: "Notify"; checked <=> notify; }
+                Button {
+                    text: "Share";
+                    primary: true;
+                    enabled: new-email != "" && !busy;
+                    clicked => { root.add(new-email, new-role, notify); }
+                }
+            }
+        }
+        if can-share: GroupBox {
+            title: "General access";
+            HorizontalLayout {
+                spacing: 6px;
+                ComboBox {
+                    horizontal-stretch: 1;
+                    model: ["Restricted: only the people above", domain == "" ? "Anyone in your organisation" : "Anyone at " + domain, "Anyone with the link"];
+                    current-index <=> link-mode;
+                    selected => { root.set-link(link-mode, link-role); }
+                }
+                if link-mode > 0: ComboBox {
+                    width: 130px;
+                    model: ["Viewer", "Commenter", "Editor"];
+                    current-index <=> link-role;
+                    selected => { root.set-link(link-mode, link-role); }
+                }
+            }
+        }
+        if !can-share: Hint { text: "You can't change who has access to this item; ask its owner."; }
+        if message != "": Rectangle {
+            border-radius: 6px;
+            background: (message-error ? Theme.bad : Theme.ok).with-alpha(0.12);
+            HorizontalBox { Text { text: message; wrap: word-wrap; horizontal-stretch: 1; } }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Button { text: "Open in Google Drive"; clicked => { root.open-drive(); } }
+            Button { text: "Copy link"; clicked => { root.copy-link(); } }
+            Rectangle { horizontal-stretch: 1; }
+            Button { text: "Close"; clicked => { root.close-window(); } }
+        }
+    }
+}

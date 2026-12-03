@@ -47,6 +47,8 @@ pub const SHARED_WITH_ME_ROOT: &str = "shared-with-me";
 /// "cloud" (not downloaded), "local" (available on this computer) or
 /// "syncing" (changed here, not uploaded yet).
 pub const STATE_XATTR: &str = "user.driftfoldersync.state";
+/// The Drive ID of a file or folder (for "Sharing and ownership").
+pub const ID_XATTR: &str = "user.driftfoldersync.id";
 const ROOT_INO: u64 = 1;
 /// Thumbnailers may download images and PDFs up to this size.
 const THUMBNAIL_LIMIT: u64 = 10 * 1024 * 1024;
@@ -1048,14 +1050,29 @@ impl Filesystem for OnDemandFs {
     }
 
     fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
-        if name != STATE_XATTR {
-            return reply.error(Errno::NO_XATTR);
-        }
         let s = &self.0;
         let (key, node) = match s.node_of(ino) {
             Ok(x) => x,
             Err(e) => return reply.error(e),
         };
+        if name == ID_XATTR {
+            let id = match &node {
+                Node::Remote(f, _) => f.id.clone(),
+                Node::Root if key != SHARED_WITH_ME_ROOT => key.clone(),
+                _ => return reply.error(Errno::NO_XATTR), // not in Drive (yet)
+            };
+            let v = id.as_bytes();
+            return if size == 0 {
+                reply.size(v.len() as u32)
+            } else if (size as usize) < v.len() {
+                reply.error(Errno::ERANGE)
+            } else {
+                reply.data(v)
+            };
+        }
+        if name != STATE_XATTR {
+            return reply.error(Errno::NO_XATTR);
+        }
         let pending = s.edits.lock().unwrap().is_pending(&key);
         let value: &[u8] = match node {
             _ if pending => b"syncing",
