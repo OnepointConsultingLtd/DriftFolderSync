@@ -25,6 +25,10 @@ pub struct FakeState {
     /// Downloads of these file IDs take this long (without stalling the
     /// server for other tests).
     pub slow: HashMap<String, std::time::Duration>,
+    /// Shared drives (id, name); each drive's root is a folder with that id.
+    pub drives: Vec<(String, String)>,
+    /// Files and folders other people have shared with this account.
+    pub shared_with_me: std::collections::HashSet<String>,
 }
 
 impl FakeState {
@@ -370,6 +374,15 @@ fn handle(st: &Arc<Mutex<FakeState>>, req: Req) -> (u16, Vec<(String, String)>, 
             }
         }
         return json(serde_json::json!({"changes": out, "newStartPageToken": s.seq.to_string()}));
+    }
+    if p == "/drive/v3/drives" && m == "GET" {
+        let drives: Vec<_> = s.drives.iter().map(|(id, name)| serde_json::json!({"id": id, "name": name})).collect();
+        return json(serde_json::json!({ "drives": drives }));
+    }
+    if p == "/drive/v3/files" && m == "GET" && req.query.get("q").is_some_and(|q| q.contains("sharedWithMe = true")) {
+        let files: Vec<&DriveFile> =
+            s.files.values().map(|(f, _)| f).filter(|f| !f.trashed && s.shared_with_me.contains(&f.id)).collect();
+        return json(serde_json::json!({ "files": files }));
     }
     if p == "/drive/v3/files" && m == "GET" {
         let (parents, name, mime) = parse_q(req.query.get("q").map(|s| s.as_str()).unwrap_or(""));

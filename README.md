@@ -258,6 +258,20 @@ happen and anything that has to be done first:
   program that has files open in the folder (or is showing it) so you can
   close it first. If a switch fails halfway, everything is put back.
 
+### What a folder contains
+
+| Choice | The folder on this computer holds |
+|---|---|
+| **My Drive (one folder)** | one cloud folder, from My Drive or a shared drive (the classic choice; paths stay as they are) |
+| **Shared drives only** | one subfolder per shared drive; drives appear and disappear as your access changes |
+| **My Drive and shared drives** | `My Drive/` and `Shared drives/<name>/`, like Google Drive for desktop (plus `Shared with me/` with files on demand) |
+| **Shared with me** | what other people have shared with you; **files on demand only**, so nobody else can make this computer download a lot |
+
+Command line: `driftfoldersync folder add … --contains folder|shared-drives|everything|shared-with-me`.
+In "Shared with me", things can't be created at the top level (only other
+people share things there), but you can work inside shared folders you may
+edit.
+
 ### Your file manager
 
 **Preferences → File managers →

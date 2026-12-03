@@ -58,6 +58,7 @@ export struct FolderConfig {
     acknowledge-abuse: bool,
     paused: bool,
     on-demand: bool,
+    scope: int,           // 0 one cloud folder, 1 all shared drives, 2 My Drive + shared drives, 3 shared with me
 }
 
 export struct AccountRow {
@@ -408,6 +409,18 @@ component FoldersPage inherits HorizontalBox {
                         }
                     }
                     Field {
+                        label: "Contains";
+                        hint: current.scope == 0 ? "One folder from My Drive (or a shared drive): this computer's folder mirrors it directly."
+                            : current.scope == 1 ? "Every shared drive you can see, one subfolder each; drives appear and disappear as your access changes."
+                            : current.scope == 2 ? "Subfolders “My Drive” and “Shared drives/…”" + (current.on-demand ? ", plus “Shared with me”." : " (with files on demand, also “Shared with me”).")
+                            : current.on-demand ? "Items other people have shared with you." : "Only available with files on demand: otherwise anyone sharing with you could fill this computer.";
+                        ComboBox {
+                            model: ["My Drive (one folder)", "Shared drives only", "My Drive and shared drives", "Shared with me"];
+                            current-index <=> current.scope;
+                            enabled: current.is-new;
+                        }
+                    }
+                    if current.scope == 0: Field {
                         label: "Folder in the cloud";
                         hint: current.shared-drive == "" ? "In My Drive" : "In shared drive “" + current.shared-drive + "”";
                         HorizontalLayout {

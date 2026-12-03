@@ -40,6 +40,9 @@ use crate::tree::{self, Mapping, RemoteTree};
 mod edit;
 
 const TTL: Duration = Duration::from_secs(1);
+/// The virtual top folder of "Shared with me": its items' real parents
+/// belong to other people and aren't visible.
+pub const SHARED_WITH_ME_ROOT: &str = "shared-with-me";
 /// Extended attribute through which file managers read a file's state:
 /// "cloud" (not downloaded), "local" (available on this computer) or
 /// "syncing" (changed here, not uploaded yet).
@@ -192,6 +195,8 @@ pub struct Shared {
     notifier: crate::notify::Notifier,
     /// `delete = "never"`: deleting is refused rather than done in the cloud.
     no_delete: bool,
+    /// This folder is "Shared with me".
+    swm: bool,
 }
 
 impl Shared {
@@ -800,6 +805,9 @@ impl Filesystem for OnDemandFs {
         if !s.is_folder(&pid) {
             return reply.error(Errno::ENOTDIR);
         }
+        if s.swm && pid == SHARED_WITH_ME_ROOT {
+            return reply.error(Errno::EACCES); // only other people can share things here
+        }
         if s.child(&pid, name).is_some() {
             return reply.error(Errno::EEXIST);
         }
@@ -878,6 +886,9 @@ impl Filesystem for OnDemandFs {
         let Some(name) = name.to_str() else { return reply.error(Errno::EINVAL) };
         if !s.is_folder(&pid) {
             return reply.error(Errno::ENOTDIR);
+        }
+        if s.swm && pid == SHARED_WITH_ME_ROOT {
+            return reply.error(Errno::EACCES);
         }
         if s.child(&pid, name).is_some() {
             return reply.error(Errno::EEXIST);
@@ -970,6 +981,9 @@ impl Filesystem for OnDemandFs {
         let (Some(name), Some(newname)) = (name.to_str(), newname.to_str()) else { return reply.error(Errno::EINVAL) };
         if !s.is_folder(&to_dir) {
             return reply.error(Errno::ENOTDIR);
+        }
+        if s.swm && from_dir != to_dir && (from_dir == SHARED_WITH_ME_ROOT || to_dir == SHARED_WITH_ME_ROOT) {
+            return reply.error(Errno::EACCES); // shared items have no folder of yours to move to or from
         }
         let Some(src) = s.child(&from_dir, name) else { return reply.error(Errno::ENOENT) };
         let dst = s.child(&to_dir, newname);
@@ -1148,6 +1162,10 @@ pub fn cache_dir(pair: &str) -> PathBuf {
 async fn root_id(env: &Env, top: &str) -> Result<String> {
     let name = &env.cfg.name;
     crate::engine::reset_if_moved(&env.db, &env.cfg)?;
+    if env.cfg.scope == crate::config::Scope::SharedWithMe {
+        env.db.set_kv(name, "root_id", SHARED_WITH_ME_ROOT)?;
+        return Ok(SHARED_WITH_ME_ROOT.into());
+    }
     if let Some(id) = env.db.get_kv(name, "root_id")? {
         let f = env.drive.get(&id).await?;
         if f.trashed {
@@ -1186,7 +1204,10 @@ async fn apply_changes(shared: &Shared, env: &Env, drive_id: Option<&str>, token
                 continue;
             }
             match ch.file {
-                Some(f) if !ch.removed && !f.trashed => {
+                Some(mut f) if !ch.removed && !f.trashed => {
+                    if shared.swm && tree.get(&id).is_some_and(|o| o.parents.iter().any(|p| p == SHARED_WITH_ME_ROOT)) {
+                        f.parents = vec![SHARED_WITH_ME_ROOT.into()];
+                    }
                     if f.parents.iter().any(|p| tree.contains(p)) {
                         if f.is_folder() && tree.get(&id).is_none() {
                             new_folders.push(id.clone());
@@ -1228,12 +1249,58 @@ async fn apply_changes(shared: &Shared, env: &Env, drive_id: Option<&str>, token
             tree.upsert(f);
         }
     }
+    if shared.swm {
+        refresh_shared_with_me(shared, env).await?;
+    }
     let mut tree = shared.tree.write().unwrap();
     // Keep the saved listing current, so the next start is instant.
     let ops = std::mem::take(&mut tree.ops);
     env.db.apply(&env.cfg.name, &ops)?;
     tree.reindex(&HashMap::new());
     Ok((new_token, true))
+}
+
+/// Everything in "Shared with me": the shared items (at the virtual top
+/// folder) and the contents of shared folders.
+async fn shared_with_me(env: &Env) -> Result<Vec<DriveFile>> {
+    let mut out = vec![];
+    for mut top in env.drive.list_shared_with_me().await? {
+        if top.is_folder() {
+            out.extend(env.drive.list_tree(&top.id, None, |_| {}).await?);
+        }
+        top.parents = vec![SHARED_WITH_ME_ROOT.into()];
+        out.push(top);
+    }
+    Ok(out)
+}
+
+/// Notice items newly shared with you, and ones no longer shared. (The
+/// change feed covers changes inside them.)
+async fn refresh_shared_with_me(shared: &Shared, env: &Env) -> Result<()> {
+    let tops = env.drive.list_shared_with_me().await?;
+    let now: std::collections::HashSet<String> = tops.iter().map(|f| f.id.clone()).collect();
+    let (gone, new): (Vec<String>, Vec<DriveFile>) = {
+        let tree = shared.tree.read().unwrap();
+        let gone = tree.children(SHARED_WITH_ME_ROOT).into_iter().map(|(_, id, _)| id).filter(|id| !now.contains(id)).collect();
+        let new = tops.into_iter().filter(|f| tree.get(&f.id).is_none()).collect();
+        (gone, new)
+    };
+    let mut add = vec![];
+    for mut f in new {
+        if f.is_folder() {
+            add.extend(env.drive.list_tree(&f.id, None, |_| {}).await?);
+        }
+        f.parents = vec![SHARED_WITH_ME_ROOT.into()];
+        add.push(f);
+    }
+    let mut tree = shared.tree.write().unwrap();
+    for id in gone {
+        tree.remove(&id);
+    }
+    for f in add {
+        tree.upsert(f);
+    }
+    Ok(())
 }
 
 /// List the whole cloud folder and save it, with the change-feed position
@@ -1245,10 +1312,13 @@ async fn full_listing(env: &Env, root: &str, drive_id: Option<&str>) -> Result<(
     env.status.update(name, |s| s.message = "Listing cloud files…".into());
     let status = env.status.clone();
     let n2 = name.clone();
-    let files = env
-        .drive
-        .list_tree(root, drive_id, |n| status.update(&n2, |s| s.message = format!("Listing cloud files… {n}")))
-        .await?;
+    let files = if root == SHARED_WITH_ME_ROOT {
+        shared_with_me(env).await?
+    } else {
+        env.drive
+            .list_tree(root, drive_id, |n| status.update(&n2, |s| s.message = format!("Listing cloud files… {n}")))
+            .await?
+    };
     env.db.clear_remote(name)?;
     let ops: Vec<crate::db::Op> = files.iter().cloned().map(crate::db::Op::PutRemote).collect();
     env.db.apply(name, &ops)?;
@@ -1456,6 +1526,7 @@ async fn start(env: &Arc<Env>) -> Result<Started> {
         db: env.db.clone(),
         notifier: env.notifier.clone(),
         no_delete: cfg.delete == crate::config::DeleteMode::Never,
+        swm: cfg.scope == crate::config::Scope::SharedWithMe,
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
     });

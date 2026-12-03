@@ -434,6 +434,38 @@ impl DriveClient {
     }
 
     /// Shared drives the user can see: (id, name).
+    /// Items others have shared with this account (the top level of
+    /// "Shared with me"; folders' contents are listed separately).
+    pub async fn list_shared_with_me(&self) -> Result<Vec<DriveFile>> {
+        let q = "sharedWithMe = true and trashed = false";
+        let mut out = Vec::new();
+        let mut page: Option<String> = None;
+        loop {
+            let p = page.clone();
+            let fields = format!("nextPageToken,files({FIELDS})");
+            let r = self
+                .execute(|c| {
+                    let mut rq = c.get(format!("{}/files", api())).query(&[
+                        ("q", q),
+                        ("fields", fields.as_str()),
+                        ("pageSize", "1000"),
+                        ("corpora", "user"),
+                    ]);
+                    if let Some(p) = &p {
+                        rq = rq.query(&[("pageToken", p)]);
+                    }
+                    rq
+                })
+                .await?;
+            let l: FileList = r.json().await?;
+            out.extend(l.files);
+            match l.next_page_token {
+                Some(t) => page = Some(t),
+                None => return Ok(out),
+            }
+        }
+    }
+
     pub async fn shared_drives(&self) -> Result<Vec<(String, String)>> {
         let mut out = Vec::new();
         let mut page: Option<String> = None;

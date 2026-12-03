@@ -33,6 +33,7 @@ mod notify;
 mod ondemand;
 mod paths;
 mod reconcile;
+mod scopes;
 mod secrets;
 mod setup;
 mod status;
@@ -218,6 +219,11 @@ enum FolderCmd {
         /// files are downloaded when opened (the local folder must be empty).
         #[arg(long)]
         full_copy: bool,
+        /// What the folder contains: one cloud folder (--remote), every shared
+        /// drive, My Drive and shared drives, or what's shared with you
+        /// (files on demand only).
+        #[arg(long, default_value = "folder", value_parser = ["folder", "shared-drives", "everything", "shared-with-me"])]
+        contains: String,
     },
     /// Stop syncing a folder (files are left untouched on both sides).
     Remove { name: String },
@@ -508,7 +514,7 @@ async fn account_cmd(a: AccountCmd) -> Result<()> {
 
 async fn folder_cmd(f: FolderCmd) -> Result<()> {
     match f {
-        FolderCmd::Add { name, account, local, remote, shared_drive, mode, interval, full_copy } => {
+        FolderCmd::Add { name, account, local, remote, shared_drive, mode, interval, full_copy, contains } => {
             let cfg = Config::load()?;
             if cfg.account(&account).is_none() {
                 bail!("no account named '{account}'");
@@ -525,6 +531,12 @@ async fn folder_cmd(f: FolderCmd) -> Result<()> {
             config::parse_interval(&interval)?;
             p.sync_interval = interval;
             p.files_on_demand = !full_copy;
+            p.scope = match contains.as_str() {
+                "shared-drives" => config::Scope::SharedDrives,
+                "everything" => config::Scope::Everything,
+                "shared-with-me" => config::Scope::SharedWithMe,
+                _ => config::Scope::Folder,
+            };
             if p.files_on_demand && std::fs::read_dir(&local).is_ok_and(|mut d| d.next().is_some()) {
                 bail!(
                     "{} isn't empty. Files on demand needs an empty folder: choose another, or add it with \

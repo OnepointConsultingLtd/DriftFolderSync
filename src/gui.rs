@@ -149,6 +149,12 @@ fn folder_row(p: &SyncPair) -> FolderConfig {
         acknowledge_abuse: p.acknowledge_abuse,
         paused: p.paused,
         on_demand: p.files_on_demand,
+        scope: match p.scope {
+            config::Scope::Folder => 0,
+            config::Scope::SharedDrives => 1,
+            config::Scope::Everything => 2,
+            config::Scope::SharedWithMe => 3,
+        },
     }
 }
 
@@ -202,6 +208,12 @@ fn pair_from_row(f: &FolderConfig) -> Result<SyncPair> {
     p.acknowledge_abuse = f.acknowledge_abuse;
     p.paused = f.paused;
     p.files_on_demand = f.on_demand;
+    p.scope = [config::Scope::Folder, config::Scope::SharedDrives, config::Scope::Everything, config::Scope::SharedWithMe]
+        [f.scope.clamp(0, 3) as usize];
+    if p.scope != config::Scope::Folder {
+        p.remote = "/".into();
+        p.shared_drive.clear();
+    }
     Ok(p)
 }
 

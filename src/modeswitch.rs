@@ -107,6 +107,12 @@ fn saved_tree(db: &Db, cfg: &SyncPair, mapping: Mapping) -> Result<RemoteTree> {
 }
 
 pub fn preview(db: &Db, cfg: &SyncPair, to_on_demand: bool) -> Result<Preview> {
+    if cfg.scope != crate::config::Scope::Folder {
+        bail!(
+            "switching isn't available yet for folders that cover several drives or “Shared with me”; \
+             remove the folder and add it again with the other setting"
+        );
+    }
     let mut blockers = vec![];
     let mut lines = vec![];
     if to_on_demand {
@@ -440,6 +446,9 @@ fn place_cached_files(cfg: &SyncPair, t: &RemoteTree, undo: &mut Undo) -> Result
 
 /// Carry out a switch for a stopped folder.
 pub fn switch(db: &Db, cfg: &SyncPair, on_demand: bool) -> Result<String> {
+    if cfg.scope != crate::config::Scope::Folder {
+        bail!("switching isn't available yet for this kind of folder");
+    }
     let procs = processes_using(&cfg.local);
     if !procs.is_empty() {
         bail!("close these programs or move them out of the folder first: {}", procs.join(", "));

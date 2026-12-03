@@ -55,7 +55,7 @@ async fn setup_with(tweak: impl FnOnce(&mut SyncPair), pre: impl FnOnce(&Path, &
 /// Start (or restart) the sync engine for `pair`, using its saved state.
 async fn start_pair(dir: tempfile::TempDir, name: String, folder: String, pair: SyncPair) -> H {
     let acct = Account {
-        name: name.clone(),
+        name: pair.account.clone(),
         email: String::new(),
         client_id: "x".into(),
         client_secret: String::new(),
@@ -885,4 +885,140 @@ async fn pause_stops_a_long_sync_at_once() {
     wait_idle(&h, c).await;
     eventually("all downloaded after resuming", || have(&h) == 20).await;
     h.task.abort();
+}
+
+fn test_drive_client(name: &str) -> DriveClient {
+    let acct = Account {
+        name: name.into(),
+        email: String::new(),
+        client_id: "x".into(),
+        client_secret: String::new(),
+        requests_per_second: 0.0,
+        request_burst: 1,
+    };
+    let http = reqwest::Client::new();
+    let tokens = Arc::new(TokenProvider::new(acct, http.clone()));
+    DriveClient::new(http, tokens, TokenBucket::new(0.0, 1.0), Bandwidth::new(0, 0))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_drives_get_a_subfolder_each() {
+    use crate::config::Scope;
+    let _ = fake();
+    let n = N.fetch_add(1, Ordering::SeqCst);
+    let tag = format!("sd{n}-{}", std::process::id());
+    let (finance, sales) = {
+        let mut s = fake().state.lock().unwrap();
+        let finance = s.add("nowhere", &format!("Finance {tag}"), FOLDER_MIME, b"", None);
+        let sales = s.add("nowhere", &format!("Sales/EMEA {tag}"), FOLDER_MIME, b"", None);
+        s.add(&finance, "budget.txt", "text/plain", b"numbers", None);
+        s.add(&sales, "leads.txt", "text/plain", b"names", None);
+        s.drives.push((finance.clone(), format!("Finance {tag}")));
+        s.drives.push((sales.clone(), format!("Sales/EMEA {tag}")));
+        (finance, sales)
+    };
+    crate::secrets::store(&tag, "refresh").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut pair = crate::accounts::new_pair(&tag, &tag, dir.path(), "/").unwrap();
+    pair.scope = Scope::SharedDrives;
+    pair.settle_time = "0s".into();
+    pair.remote_poll_interval = "1h".into();
+    let parts: Vec<SyncPair> = crate::scopes::expand(&pair, &test_drive_client(&tag))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.name.contains(&tag))
+        .collect();
+    assert_eq!(parts.len(), 2, "{:?}", parts.iter().map(|p| &p.name).collect::<Vec<_>>());
+    let f = parts.iter().find(|p| p.shared_drive == finance).unwrap();
+    assert_eq!(f.name, format!("{tag} › Finance {tag}"));
+    assert_eq!(f.local, dir.path().join(format!("Finance {tag}")));
+    assert_eq!(f.scope, Scope::Folder);
+    let s = parts.iter().find(|p| p.shared_drive == sales).unwrap();
+    assert_eq!(s.local, dir.path().join(format!("Sales／EMEA {tag}")), "'/' can't be in a folder name");
+
+    // A part syncs like any folder (here: a full copy).
+    let h = start_pair(tempfile::tempdir().unwrap(), f.name.clone(), finance.clone(), f.clone()).await;
+    sync(&h).await;
+    assert_eq!(std::fs::read_to_string(f.local.join("budget.txt")).unwrap(), "numbers");
+    assert!(crate::scopes::belongs_to(&h.name, &tag), "pausing the folder reaches its parts");
+    h.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_with_me_on_demand() {
+    use crate::config::Scope;
+    if !fuse_available() {
+        eprintln!("skipping: FUSE is not available here");
+        return;
+    }
+    let (doc, team) = {
+        let mut s = fake().state.lock().unwrap();
+        // Other people's folders, not visible to this account.
+        let theirs = s.add("someone-else", "Their stuff", FOLDER_MIME, b"", None);
+        let doc = s.add(&theirs, "shared-doc.txt", "text/plain", b"shared text", None);
+        let team = s.add(&theirs, "Team folder", FOLDER_MIME, b"", None);
+        s.add(&team, "inside.txt", "text/plain", b"inside", None);
+        s.shared_with_me.insert(doc.clone());
+        s.shared_with_me.insert(team.clone());
+        (doc, team)
+    };
+    let h = setup_with(
+        |p| {
+            p.scope = Scope::SharedWithMe;
+            p.files_on_demand = true;
+        },
+        |_, _| {},
+    )
+    .await;
+    let root = h.dir.path().to_path_buf();
+    let mut names: Vec<String> =
+        std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.retain(|n| n == "shared-doc.txt" || n == "Team folder");
+    names.sort();
+    assert_eq!(names, ["Team folder", "shared-doc.txt"]);
+    assert_eq!(std::fs::read_to_string(root.join("Team folder/inside.txt")).unwrap(), "inside");
+    assert_eq!(std::fs::read_to_string(root.join("shared-doc.txt")).unwrap(), "shared text");
+
+    // Nothing can be created at the top (only other people share things there)…
+    let e = std::fs::write(root.join("mine.txt"), "x").unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::EACCES));
+    // …but inside a shared folder it works, if you may edit it.
+    std::fs::write(root.join("Team folder/reply.txt"), "my reply").unwrap();
+    eventually("reply uploaded", || remote_child(&team, "reply.txt").is_some()).await;
+
+    // Something newly shared appears at the next check.
+    let later = {
+        let mut s = fake().state.lock().unwrap();
+        let id = s.add("someone-else-2", "later.txt", "text/plain", b"later", None);
+        s.shared_with_me.insert(id.clone());
+        id
+    };
+    sync(&h).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(root.join("later.txt").exists(), "newly shared item shown");
+    let _ = (doc, later);
+    h.tx.send(Command::Shutdown).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(10), h.task).await;
+}
+
+#[tokio::test]
+async fn everything_layout() {
+    use crate::config::Scope;
+    let _ = fake();
+    crate::secrets::store("everything-acct", "refresh").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut pair = crate::accounts::new_pair("All", "everything-acct", dir.path(), "/").unwrap();
+    pair.scope = Scope::Everything;
+    let drive = test_drive_client("everything-acct");
+    let full = crate::scopes::expand(&pair, &drive).await.unwrap();
+    assert_eq!(full[0].name, "All › My Drive");
+    assert_eq!(full[0].local, dir.path().join("My Drive"));
+    assert!(full.iter().skip(1).all(|p| p.local.starts_with(dir.path().join("Shared drives"))));
+    assert!(full.iter().all(|p| p.scope != Scope::SharedWithMe), "Shared with me only on demand");
+    pair.files_on_demand = true;
+    let od = crate::scopes::expand(&pair, &drive).await.unwrap();
+    let swm = od.last().unwrap();
+    assert_eq!((swm.name.as_str(), swm.scope), ("All › Shared with me", Scope::SharedWithMe));
+    assert_eq!(swm.local, dir.path().join("Shared with me"));
 }

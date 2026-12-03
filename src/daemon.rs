@@ -62,12 +62,18 @@ impl Controller {
     fn send(&self, pair: Option<&str>, mk: impl Fn() -> Command) -> Result<()> {
         let m = self.pairs.lock().unwrap();
         match pair {
-            Some(p) => match m.get(p) {
-                Some(h) => {
-                    let _ = h.tx.send(mk());
+            Some(p) => {
+                let mut found = false;
+                for (n, h) in m.iter() {
+                    if n == p || crate::scopes::belongs_to(n, p) {
+                        let _ = h.tx.send(mk());
+                        found = true;
+                    }
                 }
-                None => bail!("no sync folder named '{p}'"),
-            },
+                if !found {
+                    bail!("no sync folder named '{p}'");
+                }
+            }
             None => {
                 for h in m.values() {
                     let _ = h.tx.send(mk());
@@ -85,15 +91,17 @@ impl Controller {
             // Act now, even in the middle of a long sync pass.
             let m = self.pairs.lock().unwrap();
             for (n, h) in m.iter() {
-                if pair.is_none_or(|p| p == n) {
+                if pair.is_none_or(|p| p == n || crate::scopes::belongs_to(n, p)) {
                     h.interrupt.notify_waiters();
                 }
             }
         }
-        let names: Vec<String> = match pair {
-            Some(p) => vec![p.to_string()],
-            None => self.pairs.lock().unwrap().keys().cloned().collect(),
+        let mut names: Vec<String> = match pair {
+            Some(p) => vec![crate::scopes::parent_name(p).to_string()],
+            None => self.pairs.lock().unwrap().keys().map(|n| crate::scopes::parent_name(n).to_string()).collect(),
         };
+        names.sort();
+        names.dedup();
         for n in names {
             if let Err(e) = config::set_pair_key(&n, "paused", paused.into()) {
                 warn!(pair = %n, "could not save the paused state: {e:#}");
@@ -162,7 +170,7 @@ impl Controller {
     }
 }
 
-fn start_pairs(
+async fn start_pairs(
     cfg: &Config,
     http: &reqwest::Client,
     db: &Arc<Db>,
@@ -172,8 +180,8 @@ fn start_pairs(
     let notifier = Notifier::new(cfg.general.notifications);
     let mut clients: HashMap<String, Arc<DriveClient>> = HashMap::new();
     let mut out = HashMap::new();
-    for pair in &cfg.pairs {
-        let Some(acct) = cfg.account(&pair.account) else { continue };
+    for configured in &cfg.pairs {
+        let Some(acct) = cfg.account(&configured.account) else { continue };
         let drive = clients
             .entry(acct.name.clone())
             .or_insert_with(|| {
@@ -182,27 +190,62 @@ fn start_pairs(
                 Arc::new(DriveClient::new(http.clone(), tokens, bucket, bandwidth.clone()))
             })
             .clone();
-        let (tx, rx) = mpsc::unbounded_channel();
-        let interrupt = Arc::new(Notify::new());
-        let env = Env {
-            cfg: pair.clone(),
-            email: acct.email.clone(),
-            drive,
-            db: db.clone(),
-            status: status.clone(),
-            notifier: notifier.clone(),
-            max_transfers: cfg.general.max_concurrent_transfers,
-            interrupt: interrupt.clone(),
+        // Folders covering several drives run as one part per drive.
+        let parts = match crate::scopes::expand(configured, &drive).await {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(pair = %configured.name, "can't list the shared drives yet: {e:#}");
+                status.update(&configured.name, |s| {
+                    s.account = configured.account.clone();
+                    s.local = configured.local.display().to_string();
+                    s.state = crate::status::State::Error;
+                    s.message = format!("Can't list the shared drives yet (will retry): {e:#}");
+                });
+                continue;
+            }
         };
-        info!(pair = %pair.name, local = %pair.local.display(), remote = %pair.remote, "starting");
-        let handle = if pair.files_on_demand {
-            tokio::spawn(crate::ondemand::run(env, rx))
-        } else {
-            tokio::spawn(engine::run(env, rx))
-        };
-        out.insert(pair.name.clone(), Running { tx, interrupt, handle });
+        for pair in parts {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let interrupt = Arc::new(Notify::new());
+            let env = Env {
+                cfg: pair.clone(),
+                email: acct.email.clone(),
+                drive: drive.clone(),
+                db: db.clone(),
+                status: status.clone(),
+                notifier: notifier.clone(),
+                max_transfers: cfg.general.max_concurrent_transfers,
+                interrupt: interrupt.clone(),
+            };
+            info!(pair = %pair.name, local = %pair.local.display(), remote = %pair.remote, "starting");
+            let handle = if pair.files_on_demand {
+                tokio::spawn(crate::ondemand::run(env, rx))
+            } else {
+                tokio::spawn(engine::run(env, rx))
+            };
+            out.insert(pair.name.clone(), Running { tx, interrupt, handle });
+        }
     }
     out
+}
+
+/// Names of the parts the configured folders would run as now (to notice
+/// shared drives being added or removed).
+async fn expected_parts(cfg: &Config, http: &reqwest::Client, bandwidth: &Bandwidth) -> Option<Vec<String>> {
+    let mut names = vec![];
+    for p in &cfg.pairs {
+        if matches!(p.scope, crate::config::Scope::Folder | crate::config::Scope::SharedWithMe) {
+            names.push(p.name.clone());
+            continue;
+        }
+        let acct = cfg.account(&p.account)?;
+        let tokens = Arc::new(TokenProvider::new(acct.clone(), http.clone()));
+        let bucket = TokenBucket::new(acct.requests_per_second, acct.request_burst as f64);
+        let drive = DriveClient::new(http.clone(), tokens, bucket, bandwidth.clone());
+        names.extend(crate::scopes::expand(p, &drive).await.ok()?.into_iter().map(|p| p.name));
+    }
+    names.sort();
+    Some(names)
 }
 
 async fn stop_pairs(running: HashMap<String, Running>, status: &StatusHub) {
@@ -234,7 +277,7 @@ pub async fn run(no_tray: bool) -> Result<()> {
     let status = StatusHub::new();
     let bandwidth = Bandwidth::new(cfg.general.max_upload_kibps, cfg.general.max_download_kibps);
     let mut http = http_client(&cfg)?;
-    let mut running = start_pairs(&cfg, &http, &db, &status, &bandwidth);
+    let mut running = start_pairs(&cfg, &http, &db, &status, &bandwidth).await;
 
     let ctl = Controller {
         pairs: Arc::new(Mutex::new(running.iter().map(|(k, v)| (k.clone(), PairHandle { tx: v.tx.clone(), interrupt: v.interrupt.clone() })).collect())),
@@ -289,6 +332,9 @@ pub async fn run(no_tray: bool) -> Result<()> {
         }
     });
 
+    // Shared drives come and go: check every 10 minutes.
+    let mut drives_check = tokio::time::interval(Duration::from_secs(600));
+    drives_check.tick().await;
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     info!("DriftFolderSync {} running with {} sync folder(s)", env!("CARGO_PKG_VERSION"), running.len());
@@ -298,6 +344,18 @@ pub async fn run(no_tray: bool) -> Result<()> {
             _ = sigterm.recv() => break,
             _ = ctl.quit.notified() => break,
             _ = sighup.recv() => ctl.reload.notify_one(),
+            _ = drives_check.tick() => {
+                if cfg.pairs.iter().any(|p| !matches!(p.scope, crate::config::Scope::Folder | crate::config::Scope::SharedWithMe)) {
+                    if let Some(want) = expected_parts(&cfg, &http, &bandwidth).await {
+                        let mut have: Vec<String> = running.keys().cloned().collect();
+                        have.sort();
+                        if want != have {
+                            info!("shared drives changed; reloading");
+                            ctl.reload.notify_one();
+                        }
+                    }
+                }
+            }
             _ = ctl.switch.notified() => {
                 let jobs = std::mem::take(&mut *ctl.switches.lock().unwrap());
                 info!("switching {} folder(s); pausing syncing meanwhile", jobs.len());
@@ -317,7 +375,7 @@ pub async fn run(no_tray: bool) -> Result<()> {
                     cfg = new;
                 }
                 http = http_client(&cfg)?;
-                running = start_pairs(&cfg, &http, &db, &status, &bandwidth);
+                running = start_pairs(&cfg, &http, &db, &status, &bandwidth).await;
                 *ctl.pairs.lock().unwrap() = running.iter().map(|(k, v)| (k.clone(), PairHandle { tx: v.tx.clone(), interrupt: v.interrupt.clone() })).collect();
             }
             _ = ctl.reload.notified() => {
@@ -328,7 +386,7 @@ pub async fn run(no_tray: bool) -> Result<()> {
                         cfg = new;
                         bandwidth.update(cfg.general.max_upload_kibps, cfg.general.max_download_kibps).await;
                         http = http_client(&cfg)?;
-                        running = start_pairs(&cfg, &http, &db, &status, &bandwidth);
+                        running = start_pairs(&cfg, &http, &db, &status, &bandwidth).await;
                         *ctl.pairs.lock().unwrap() =
                             running.iter().map(|(k, v)| (k.clone(), PairHandle { tx: v.tx.clone(), interrupt: v.interrupt.clone() })).collect();
                     }

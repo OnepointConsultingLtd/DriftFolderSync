@@ -194,8 +194,12 @@ impl Shared {
     }
 
     /// Record remote changes made by us in the tree and the saved listing.
-    pub(super) fn remember(&self, f: DriveFile) {
+    pub(super) fn remember(&self, mut f: DriveFile) {
         let mut t = self.tree.write().unwrap();
+        // Shared items keep their place at the top of "Shared with me".
+        if self.swm && t.get(&f.id).is_some_and(|o| o.parents.iter().any(|p| p == super::SHARED_WITH_ME_ROOT)) {
+            f.parents = vec![super::SHARED_WITH_ME_ROOT.into()];
+        }
         t.upsert(f);
         let ops = std::mem::take(&mut t.ops);
         t.reindex(&HashMap::new());

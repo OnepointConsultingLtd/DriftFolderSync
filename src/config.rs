@@ -137,6 +137,22 @@ pub enum SymlinkMode {
     Rclonelink,
 }
 
+/// What a sync folder covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Scope {
+    /// One cloud folder (`remote`, in My Drive or `shared_drive`).
+    #[default]
+    Folder,
+    /// Every shared drive, one subfolder each.
+    SharedDrives,
+    /// "My Drive/" and "Shared drives/<name>/" (plus "Shared with me/" when
+    /// files are on demand), like Google Drive for desktop.
+    Everything,
+    /// Items others have shared with you (files on demand only).
+    SharedWithMe,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum DeleteMode {
@@ -223,11 +239,18 @@ pub struct SyncPair {
     /// Pause this folder.
     #[serde(default)]
     pub paused: bool,
+    /// What this folder covers; see [`Scope`].
+    #[serde(default, skip_serializing_if = "is_folder_scope")]
+    pub scope: Scope,
     /// Files on demand: the folder shows the whole cloud tree, but a file
     /// is downloaded only when it is opened (a FUSE mount; read-only for
     /// now). The local folder must be empty.
     #[serde(default)]
     pub files_on_demand: bool,
+}
+
+fn is_folder_scope(s: &Scope) -> bool {
+    *s == Scope::Folder
 }
 
 fn default_remote() -> String {
@@ -341,6 +364,13 @@ impl Config {
             }
             if !p.local.is_absolute() {
                 bail!("sync '{}': local path must be absolute", p.name);
+            }
+            if p.scope == Scope::SharedWithMe && !p.files_on_demand {
+                bail!(
+                    "sync '{}': \"Shared with me\" is only available with files on demand (otherwise other people \
+                     could make this computer download anything they share)",
+                    p.name
+                );
             }
             parse_interval(&p.sync_interval)?;
             parse_duration(&p.remote_poll_interval)?;
