@@ -208,6 +208,7 @@ fn pair_from_row(f: &FolderConfig) -> Result<SyncPair> {
 fn new_folder_row(account: &str) -> FolderConfig {
     let mut row = folder_row(&accounts::new_pair("x", "x", std::path::Path::new("/"), "/").unwrap());
     row.is_new = true;
+    row.on_demand = true; // nothing is downloaded until it is opened
     row.name = ss("");
     row.account = ss(account);
     row.local = ss("");
@@ -889,7 +890,8 @@ fn wire(app: &Rc<App>, ui: &MainWindow) {
                     if p.files_on_demand && std::fs::read_dir(&p.local).is_ok_and(|mut d| d.next().is_some()) {
                         bail!(
                             "files on demand needs an empty folder on this computer, and {} isn't empty. Choose a new \
-                             or empty folder (switching an existing folder comes with editing support).",
+                             or empty folder, or turn Files on demand off to add it as a full copy (you can switch it \
+                             to files on demand afterwards).",
                             p.local.display()
                         );
                     }
@@ -1227,6 +1229,46 @@ fn wire(app: &Rc<App>, ui: &MainWindow) {
         ui.on_tree_cancel(move || {
             *a.tree.borrow_mut() = None;
             a.ui().set_tree_open(false);
+        });
+    }
+
+    // ---- switching a folder between full copy and on demand
+    {
+        let a = app.clone();
+        ui.on_request_mode(move |on| {
+            let row = a.ui().get_current_folder();
+            let Ok(pair) = pair_from_row(&row) else { return };
+            let Some(saved) = Config::load().ok().and_then(|c| c.pair(&pair.name).cloned()) else { return };
+            let name = saved.name.clone();
+            a.toast("Working out what switching involves…", false);
+            a.run(
+                async move {
+                    tokio::task::spawn_blocking(move || crate::modeswitch::preview(&crate::modeswitch::open_db()?, &saved, on)).await?
+                },
+                move |app, r| {
+                    app.load_config(); // show the folder as it really is until switched
+                    match r {
+                        Err(e) => app.toast(format!("Can't switch: {e:#}"), true),
+                        Ok(p) if !p.blockers.is_empty() => {
+                            let body = format!("{}\n\nNot possible yet:\n• {}", p.text, p.blockers.join("\n• "));
+                            app.ask(&p.title, &body, "OK", |_| {});
+                        }
+                        Ok(p) => {
+                            let name = name.clone();
+                            app.ask(&p.title, &p.text, "Switch", move |app| {
+                                let n2 = name.clone();
+                                app.run(
+                                    async move { ipc::request(&Request::SwitchMode { pair: n2, on_demand: on }).await },
+                                    |app, r| match r {
+                                        Ok(_) => app.toast("Switching… you'll get a notification when it's done.", false),
+                                        Err(e) => app.toast(format!("Can't switch: {e:#}"), true),
+                                    },
+                                );
+                            });
+                        }
+                    }
+                },
+            );
         });
     }
 

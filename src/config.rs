@@ -510,6 +510,11 @@ mod tests {
 
     #[test]
     fn gui_edits_keep_comments() {
+        // The shared test set-up changes the settings path the first time it
+        // runs; make sure that has happened before taking it over.
+        let _ = crate::testsupport::fake();
+        let _lock = crate::testsupport::CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var_os("DRIFTFOLDERSYNC_CONFIG_DIR");
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("DRIFTFOLDERSYNC_CONFIG_DIR", dir.path());
         std::fs::write(Config::path(), include_str!("../config.example.toml")).unwrap();
@@ -530,7 +535,11 @@ mod tests {
         assert_eq!(again.pair("onepoint").unwrap().sync_interval, "realtime");
         remove_table("sync", "bkconnect").unwrap();
         assert!(Config::load().unwrap().pair("bkconnect").is_none());
-        std::env::remove_var("DRIFTFOLDERSYNC_CONFIG_DIR");
+        // Restore, never remove: unset, settings would go to the real file.
+        match previous {
+            Some(p) => std::env::set_var("DRIFTFOLDERSYNC_CONFIG_DIR", p),
+            None => std::env::set_var("DRIFTFOLDERSYNC_CONFIG_DIR", std::env::temp_dir().join("driftfoldersync-test-config")),
+        }
     }
 
     #[test]

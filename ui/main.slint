@@ -353,6 +353,7 @@ component FoldersPage inherits HorizontalBox {
     callback save(FolderConfig);
     callback remove(string);
     callback reset(string);
+    callback request-mode(bool);
     callback browse-local();
     callback browse-remote();
     callback selective();
@@ -423,8 +424,9 @@ component FoldersPage inherits HorizontalBox {
                                 : "Off: everything is copied to this computer and kept in sync both ways.")
                             : (current.on-demand
                                 ? "This folder downloads files when they're opened."
-                                : "Everything is kept on this computer.") + " Switching an existing folder comes with editing support.";
-                        Switch { checked <=> current.on-demand; enabled: current.is-new; }
+                                : "Everything is kept on this computer.") + " Switching shows what will happen first.";
+                        if current.is-new: Switch { checked <=> current.on-demand; }
+                        if !current.is-new: Switch { checked: current.on-demand; toggled => { root.request-mode(self.checked); } }
                     }
                     if !current.on-demand: Field {
                         label: "Direction";
@@ -1066,6 +1068,7 @@ export component MainWindow inherits Window {
     in property <string> confirm-title;
     in property <string> confirm-body;
     in property <string> confirm-ok-text;
+    callback request-mode(bool);
     callback confirm-ok();
     callback confirm-cancel();
     in property <[FmLine]> fm-lines;
@@ -1164,6 +1167,7 @@ export component MainWindow inherits Window {
                 save(f) => { root.save-folder(f); }
                 remove(n) => { root.remove-folder(n); }
                 reset(n) => { root.reset-folder(n); }
+                request-mode(on) => { root.request-mode(on); }
                 browse-local => { root.browse-local(); }
                 browse-remote => { root.browse-remote(); }
                 selective => { root.selective(); }

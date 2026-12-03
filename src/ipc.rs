@@ -23,6 +23,8 @@ pub enum Request {
     Quit,
     /// Files on demand: drop downloaded copies (absolute paths).
     FreeUp { paths: Vec<String> },
+    /// Switch a folder between a full copy and files on demand.
+    SwitchMode { pair: String, on_demand: bool },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

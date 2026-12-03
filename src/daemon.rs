@@ -44,6 +44,9 @@ pub struct Controller {
     pub status: StatusHub,
     pub quit: Arc<Notify>,
     pub reload: Arc<Notify>,
+    /// Folders to switch between full copy and on demand (name, on_demand).
+    pub switches: Arc<Mutex<Vec<(String, bool)>>>,
+    pub switch: Arc<Notify>,
     pub rt: tokio::runtime::Handle,
 }
 
@@ -113,6 +116,14 @@ impl Controller {
             }
             Request::Quit => {
                 self.quit.notify_one();
+                Ok(())
+            }
+            Request::SwitchMode { pair, on_demand } => {
+                if !self.pairs.lock().unwrap().contains_key(&pair) {
+                    return Response::err(format!("no sync folder named '{pair}'"));
+                }
+                self.switches.lock().unwrap().push((pair, on_demand));
+                self.switch.notify_one();
                 Ok(())
             }
             Request::FreeUp { paths } => {
@@ -210,6 +221,8 @@ pub async fn run(no_tray: bool) -> Result<()> {
         status: status.clone(),
         quit: Arc::new(Notify::new()),
         reload: Arc::new(Notify::new()),
+        switches: Arc::new(Mutex::new(Vec::new())),
+        switch: Arc::new(Notify::new()),
         rt: tokio::runtime::Handle::current(),
     };
 
@@ -265,6 +278,28 @@ pub async fn run(no_tray: bool) -> Result<()> {
             _ = sigterm.recv() => break,
             _ = ctl.quit.notified() => break,
             _ = sighup.recv() => ctl.reload.notify_one(),
+            _ = ctl.switch.notified() => {
+                let jobs = std::mem::take(&mut *ctl.switches.lock().unwrap());
+                info!("switching {} folder(s); pausing syncing meanwhile", jobs.len());
+                stop_pairs(std::mem::take(&mut running), &status).await;
+                let notifier = crate::notify::Notifier::new(true);
+                for (name, on_demand) in jobs {
+                    let Some(pair) = cfg.pair(&name).cloned() else { continue };
+                    let db2 = db.clone();
+                    let r = tokio::task::spawn_blocking(move || crate::modeswitch::switch(&db2, &pair, on_demand)).await;
+                    match r {
+                        Ok(Ok(msg)) => notifier.send("DriftFolderSync: folder switched", &msg),
+                        Ok(Err(e)) => notifier.send("DriftFolderSync: couldn't switch the folder", &format!("{name}: {e:#}")),
+                        Err(e) => error!("switching '{name}' crashed: {e}"),
+                    }
+                }
+                if let Ok(new) = Config::load() {
+                    cfg = new;
+                }
+                http = http_client(&cfg)?;
+                running = start_pairs(&cfg, &http, &db, &status, &bandwidth);
+                *ctl.pairs.lock().unwrap() = running.iter().map(|(k, v)| (k.clone(), v.tx.clone())).collect();
+            }
             _ = ctl.reload.notified() => {
                 match Config::load() {
                     Ok(new) => {

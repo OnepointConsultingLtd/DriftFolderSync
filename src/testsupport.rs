@@ -153,6 +153,9 @@ pub struct Fake {
 
 /// The shared fake server (one per test binary), plus process-wide test
 /// environment set-up (token file store, temporary data/trash dirs).
+/// Held by tests that write the settings file, which is process-wide.
+pub static CONFIG_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn fake() -> &'static Fake {
     static F: OnceLock<Fake> = OnceLock::new();
     F.get_or_init(|| {
@@ -162,6 +165,10 @@ pub fn fake() -> &'static Fake {
         std::env::set_var("DRIFTFOLDERSYNC_TOKEN_STORE", "file");
         std::env::set_var("DRIFTFOLDERSYNC_DATA_DIR", tmp.join("data"));
         std::env::set_var("XDG_DATA_HOME", tmp.join("xdg"));
+        // Never touch the real settings or caches.
+        std::env::set_var("DRIFTFOLDERSYNC_CONFIG_DIR", tmp.join("config"));
+        std::env::set_var("XDG_CONFIG_HOME", tmp.join("xdg-config"));
+        std::env::set_var("XDG_CACHE_HOME", tmp.join("cache"));
         let state = Arc::new(Mutex::new(FakeState::new()));
         let st2 = state.clone();
         let (tx, rx) = std::sync::mpsc::channel();

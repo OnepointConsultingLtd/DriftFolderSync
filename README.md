@@ -28,6 +28,7 @@ AppImage for Ubuntu 26.04 and newer.
 - [OAuth set-up](#oauth-set-up)
 - [Quick start](#quick-start)
 - [Setting up another computer](#setting-up-another-computer)
+- [Files on demand](#files-on-demand)
 - [Sync frequency and batching](#sync-frequency-and-batching)
 - [How it stays light on the system](#how-it-stays-light-on-the-system)
 - [Safety](#safety)
@@ -66,7 +67,7 @@ Compared with Drive for desktop (Windows/macOS):
 | Resumable uploads of large files, MD5 verification | ✅ |
 | Renames and moves without re-uploading | ✅ detected by inode locally and by file ID remotely |
 | Symbolic links | ✅ optional, compatible with `rclone --links` (`.rclonelink`); when off, `.rclonelink` files in the cloud are left alone |
-| Streaming (files on demand) | 🚧 read-only preview: `driftfoldersync folder add … --on-demand` mounts an **empty** folder showing the whole cloud tree and downloads files when opened. Editing and offline pinning are in progress ([design](docs/design/files-on-demand.md)) |
+| Streaming (files on demand) | ✅ the default for new folders: the folder shows everything in the cloud but downloads a file only when it is opened; edits are uploaded when you save. Existing folders can be switched either way ([details](#files-on-demand)) |
 | File-manager status icons | ✅ for files-on-demand folders: a cloud on cloud-only files, a tick on downloaded ones, and **Download now** / **Free up space** in the right-click menu. Dolphin, Files (Nautilus) and Nemo; set up in **Preferences → File managers** |
 | Google Photos backup | ❌ not implemented |
 
@@ -223,13 +224,43 @@ Google Cloud steps:
    folder. The first sync compares what's already there with Drive and
    downloads only what's missing.
 
-Accounts that are already set up there, and folders that are already
-synced, are left as they are, so importing twice does no harm.
+Importing again (for example after changing a setting on the first
+computer) updates the accounts and folders that already exist. You see
+every change first, with what it means (for instance, a new OAuth client
+needs signing in again) and confirm before anything is written; switching
+a folder between files on demand and a full copy is left to the folder's
+own setting.
 
-## Files on demand and your file manager
+## Files on demand
 
-A folder added with `--on-demand` shows everything in its cloud folder but
-downloads a file only when an app opens it. **Preferences → File managers →
+New folders use **files on demand**: the folder shows everything in its
+cloud folder, with real sizes and dates, but a file is downloaded only when
+an app opens it (file managers peeking at a file's type don't count).
+Downloaded files stay until you free up the space. Edits are written
+locally and uploaded once the file has been closed for a moment; new
+files, renames, moves, deletions (to the Drive bin) and new folders go to
+Drive as well. If a file changes here and in the cloud at once, both
+versions are kept. The folder on this computer must be empty when it is
+added; pick **Full copy** (`--full-copy`) to keep everything locally.
+
+**Switching an existing folder** (the folder's *Files on demand* switch, or
+`driftfoldersync folder mode <name> on-demand|full`) first shows what will
+happen and anything that has to be done first:
+
+- *Full copy → on demand*: everything already here stays available
+  offline (files are moved into the download cache, nothing is
+  transferred); free up space afterwards as you like. Files excluded from
+  syncing are moved to "<folder> (kept on this computer)".
+- *On demand → full copy*: shows how much has to be downloaded and checks
+  the free space; files already downloaded are moved into place and the
+  rest is downloaded by the normal sync, which you can pause.
+- Either way it waits until nothing is waiting to upload, and names any
+  program that has files open in the folder (or is showing it) so you can
+  close it first. If a switch fails halfway, everything is put back.
+
+### Your file manager
+
+**Preferences → File managers →
 Set up** adds status icons and right-click actions:
 
 | File manager | Icons | Right-click | Notes |
@@ -308,8 +339,9 @@ driftfoldersync status [--json]              state of every folder
 driftfoldersync pause|resume|sync-now [folder]
 driftfoldersync interval <folder> <realtime|1m|5m|30m|…>
 driftfoldersync confirm-deletes <folder>
-driftfoldersync account add|login|logout|list
-driftfoldersync folder add|remove|list|reset
+driftfoldersync account add|login|logout [--revoke-everywhere]|list
+driftfoldersync folder add [--full-copy]|remove|list|reset
+driftfoldersync folder mode <name> on-demand|full    switch a folder's mode
 driftfoldersync setup export|import <file>   copy accounts and folders to another computer
 driftfoldersync open <file.gdoc>             open a document link in the browser
 driftfoldersync autostart on|off

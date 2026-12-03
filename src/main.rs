@@ -27,6 +27,7 @@ mod install;
 mod integration;
 mod ipc;
 mod limiter;
+mod modeswitch;
 mod localfs;
 mod notify;
 mod ondemand;
@@ -212,10 +213,11 @@ enum FolderCmd {
         /// realtime, 1m, 5m, 30m, …
         #[arg(long, default_value = "realtime")]
         interval: String,
-        /// Files on demand: show the whole cloud folder, download files only
-        /// when opened (the local folder must be empty).
+        /// Keep a full copy of everything on this computer. Without it the
+        /// folder uses files on demand: the whole cloud folder is shown, and
+        /// files are downloaded when opened (the local folder must be empty).
         #[arg(long)]
-        on_demand: bool,
+        full_copy: bool,
     },
     /// Stop syncing a folder (files are left untouched on both sides).
     Remove { name: String },
@@ -223,6 +225,15 @@ enum FolderCmd {
     List,
     /// Forget sync state so the folder is re-compared from scratch.
     Reset { name: String },
+    /// Switch a folder between files on demand and a full copy.
+    Mode {
+        name: String,
+        #[arg(value_parser = ["on-demand", "full"])]
+        mode: String,
+        /// Switch without asking.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 fn init_logging(daemon: bool) {
@@ -497,7 +508,7 @@ async fn account_cmd(a: AccountCmd) -> Result<()> {
 
 async fn folder_cmd(f: FolderCmd) -> Result<()> {
     match f {
-        FolderCmd::Add { name, account, local, remote, shared_drive, mode, interval, on_demand } => {
+        FolderCmd::Add { name, account, local, remote, shared_drive, mode, interval, full_copy } => {
             let cfg = Config::load()?;
             if cfg.account(&account).is_none() {
                 bail!("no account named '{account}'");
@@ -513,7 +524,14 @@ async fn folder_cmd(f: FolderCmd) -> Result<()> {
             };
             config::parse_interval(&interval)?;
             p.sync_interval = interval;
-            p.files_on_demand = on_demand;
+            p.files_on_demand = !full_copy;
+            if p.files_on_demand && std::fs::read_dir(&local).is_ok_and(|mut d| d.next().is_some()) {
+                bail!(
+                    "{} isn't empty. Files on demand needs an empty folder: choose another, or add it with \
+                     --full-copy (and switch it later with `driftfoldersync folder mode {name} on-demand`)",
+                    local.display()
+                );
+            }
             config::append_table("sync", &p)?;
             println!("Added '{name}': {} ⇄ {}{}", local.display(), if p.shared_drive.is_empty() { "My Drive" } else { &p.shared_drive }, p.remote);
             if ipc::daemon_running().await {
@@ -552,6 +570,42 @@ async fn folder_cmd(f: FolderCmd) -> Result<()> {
                     p.sync_interval,
                     if p.paused { "\tpaused" } else { "" }
                 );
+            }
+            Ok(())
+        }
+        FolderCmd::Mode { name, mode, yes } => {
+            let cfg = Config::load()?;
+            let pair = cfg.pair(&name).with_context(|| format!("no sync folder named '{name}'"))?.clone();
+            let on_demand = mode == "on-demand";
+            if pair.files_on_demand == on_demand {
+                println!("'{name}' already uses {}.", if on_demand { "files on demand" } else { "a full copy" });
+                return Ok(());
+            }
+            let db = modeswitch::open_db()?;
+            let p = modeswitch::preview(&db, &pair, on_demand)?;
+            println!("{}\n\n{}", p.title, p.text);
+            if !p.blockers.is_empty() {
+                bail!("can't switch yet:\n  {}", p.blockers.join("\n  "));
+            }
+            if !yes {
+                use std::io::{BufRead, IsTerminal, Write};
+                if !std::io::stdin().is_terminal() {
+                    bail!("not switched: run again with --yes");
+                }
+                print!("\nSwitch now? [y/N] ");
+                std::io::stdout().flush()?;
+                let mut answer = String::new();
+                std::io::stdin().lock().read_line(&mut answer)?;
+                if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes") {
+                    println!("Nothing changed.");
+                    return Ok(());
+                }
+            }
+            if ipc::daemon_running().await {
+                ipc::request(&Request::SwitchMode { pair: name, on_demand }).await?;
+                println!("Switching… you'll get a notification when it's done.");
+            } else {
+                println!("{}", modeswitch::switch(&db, &pair, on_demand)?);
             }
             Ok(())
         }

@@ -752,3 +752,97 @@ async fn files_on_demand_changes_survive_a_restart() {
     let _ = tokio::time::timeout(Duration::from_secs(10), h.task).await;
     let _ = std::fs::remove_dir_all(crate::ondemand::cache_dir(&h.name));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_between_full_copy_and_on_demand() {
+    if !fuse_available() {
+        eprintln!("skipping: FUSE is not available here");
+        return;
+    }
+    let h = setup_with(
+        |_| {},
+        |dir, folder| {
+            let mut s = fake().state.lock().unwrap();
+            s.add(folder, "a.txt", "text/plain", b"alpha", None);
+            let sub = s.add(folder, "sub", FOLDER_MIME, b"", None);
+            s.add(&sub, "b.txt", "text/plain", b"bravo", None);
+            drop(s);
+            std::fs::write(dir.join("scratch.tmp"), "excluded, never synced").unwrap();
+        },
+    )
+    .await;
+    sync(&h).await;
+    let root = h.dir.path().to_path_buf();
+    assert_eq!(std::fs::read_to_string(root.join("sub/b.txt")).unwrap(), "bravo");
+    let a_id = remote_path(&h, "a.txt").unwrap().id;
+    let uploads_before = uploads(&a_id);
+
+    // The settings file needs the folder (the switch records the new mode).
+    let _config = crate::testsupport::CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let acct = Account {
+        name: h.name.clone(),
+        email: String::new(),
+        client_id: "x".into(),
+        client_secret: String::new(),
+        requests_per_second: 0.0,
+        request_burst: 1,
+    };
+    crate::config::append_table("account", &acct).unwrap();
+    crate::config::append_table("sync", &h.pair).unwrap();
+    let db = Db::open(&crate::paths::data_dir().join(format!("{}.db", h.name))).unwrap();
+
+    // Full copy → on demand.
+    h.tx.send(Command::Shutdown).unwrap();
+    let h = {
+        let H { dir, name, folder, task, mut pair, .. } = h;
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+        let p = crate::modeswitch::preview(&db, &pair, true).unwrap();
+        assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+        assert!(p.text.contains("stays available offline"), "{}", p.text);
+        assert!(p.text.contains("1 file(s) excluded from syncing"), "{}", p.text);
+        let kept = dir.path().with_file_name(format!(
+            "{} (kept on this computer)",
+            dir.path().file_name().unwrap().to_string_lossy()
+        ));
+        // A switch that fails halfway puts everything back: here the place
+        // for the unsynced file is taken by a file.
+        std::fs::write(&kept, "in the way").unwrap();
+        assert!(crate::modeswitch::switch(&db, &pair, true).is_err());
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "alpha", "moved back");
+        assert_eq!(std::fs::read_to_string(dir.path().join("sub/b.txt")).unwrap(), "bravo", "moved back");
+        assert!(dir.path().join("scratch.tmp").exists());
+        assert!(!db.load_entries(&name).unwrap().is_empty(), "sync records kept");
+        std::fs::remove_file(&kept).unwrap();
+        crate::modeswitch::switch(&db, &pair, true).unwrap();
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none(), "emptied for mounting");
+        assert_eq!(std::fs::read_to_string(kept.join("scratch.tmp")).unwrap(), "excluded, never synced");
+        let _ = std::fs::remove_dir_all(&kept);
+        pair.files_on_demand = true;
+        start_pair(dir, name, folder, pair).await
+    };
+    let state = |p: &str| crate::file_state(&root.join(p)).unwrap_or_default();
+    assert_eq!(state("a.txt"), "local", "everything stays available offline");
+    assert_eq!(state("sub/b.txt"), "local");
+    assert_eq!(std::fs::read_to_string(root.join("sub/b.txt")).unwrap(), "bravo");
+
+    // On demand → full copy, after freeing one file: it is downloaded again.
+    crate::ondemand::free_up(&[root.join("a.txt")]).unwrap();
+    assert_eq!(state("a.txt"), "cloud");
+    let p = crate::modeswitch::preview(&db, &h.pair, false).unwrap();
+    assert!(p.text.contains("1 file(s) (5 B) will be downloaded"), "{}", p.text);
+    h.tx.send(Command::Shutdown).unwrap();
+    let h = {
+        let H { dir, name, folder, task, mut pair, .. } = h;
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+        crate::modeswitch::switch(&db, &pair, false).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("sub/b.txt")).unwrap(), "bravo", "moved into place");
+        pair.files_on_demand = false;
+        start_pair(dir, name, folder, pair).await
+    };
+    assert!(!h.pair.files_on_demand);
+    sync(&h).await;
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "alpha", "downloaded again");
+    assert_eq!(uploads(&a_id), uploads_before, "nothing re-uploaded");
+    assert_eq!(remote_content(&a_id), b"alpha");
+    h.task.abort();
+}

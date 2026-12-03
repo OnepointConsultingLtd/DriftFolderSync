@@ -276,8 +276,8 @@ pub fn plan(cfg: &Config, text: &str, home: &Path) -> Result<Plan> {
             plan.push(
                 ItemKind::Skipped,
                 format!(
-                    "Folder '{}': switching to {to} isn't possible by import yet (switching modes comes with editing support \
-                     for on-demand folders); left as it is.",
+                    "Folder '{}': switching to {to} isn't done by import (it needs its own preview); left as it is. Use the \
+                     folder's Files on demand switch, or `driftfoldersync folder mode`.",
                     e.name
                 ),
             );
