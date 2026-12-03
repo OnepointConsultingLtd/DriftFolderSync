@@ -152,9 +152,14 @@ enum SetupCmd {
         #[arg(long)]
         no_folders: bool,
     },
-    /// Add the accounts and folders from a set-up file. New folders are
-    /// added paused; sign in to each new account afterwards.
-    Import { file: PathBuf },
+    /// Add or update accounts and folders from a set-up file. Shows what
+    /// would change and asks first; new folders are added paused.
+    Import {
+        file: PathBuf,
+        /// Apply without asking.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -415,9 +420,28 @@ async fn run(cmd: Cmd) -> Result<()> {
             println!("It contains your OAuth client secrets: keep it private and delete it once imported.");
             Ok(())
         }
-        Cmd::Setup(SetupCmd::Import { file }) => {
-            let sum = setup::import(&file)?;
-            println!("{}", sum.message());
+        Cmd::Setup(SetupCmd::Import { file, yes }) => {
+            let plan = setup::preview(&file)?;
+            println!("{}", plan.text());
+            if plan.is_empty() {
+                return Ok(());
+            }
+            if !yes {
+                use std::io::{BufRead, IsTerminal, Write};
+                if !std::io::stdin().is_terminal() {
+                    bail!("not applied: run again with --yes to apply these changes");
+                }
+                print!("\nApply these changes? [y/N] ");
+                std::io::stdout().flush()?;
+                let mut answer = String::new();
+                std::io::stdin().lock().read_line(&mut answer)?;
+                if !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes") {
+                    println!("Nothing changed.");
+                    return Ok(());
+                }
+            }
+            setup::apply(&plan).await?;
+            println!("Applied.");
             let _ = ipc::request(&Request::Reload).await;
             Ok(())
         }

@@ -267,6 +267,8 @@ struct App {
     confirm: RefCell<Option<(String, Instant)>>,
     toast_timer: slint::Timer,
     update: RefCell<Option<crate::update::Release>>,
+    /// What to do if the open confirmation dialog is accepted.
+    on_confirm: RefCell<Option<Box<dyn FnOnce(&Rc<App>)>>>,
 }
 
 impl App {
@@ -284,6 +286,16 @@ impl App {
                 ui.set_toast(ss(""));
             }
         });
+    }
+
+    /// Show the confirmation dialog; `action` runs if the user accepts.
+    fn ask(&self, title: &str, body: &str, ok_text: &str, action: impl FnOnce(&Rc<App>) + 'static) {
+        *self.on_confirm.borrow_mut() = Some(Box::new(action));
+        let ui = self.ui();
+        ui.set_confirm_title(ss(title));
+        ui.set_confirm_body(ss(body));
+        ui.set_confirm_ok_text(ss(ok_text));
+        ui.set_confirm_open(true);
     }
 
     /// Ask for a second click within 5 s before doing something drastic.
@@ -605,6 +617,7 @@ pub fn run(rt: Handle) -> Result<()> {
         confirm: RefCell::new(None),
         toast_timer: slint::Timer::default(),
         update: RefCell::new(None),
+        on_confirm: RefCell::new(None),
     });
     app.load_config();
 
@@ -996,13 +1009,25 @@ fn wire(app: &Rc<App>, ui: &MainWindow) {
                         .send()
                         .await?;
                     let Some(path) = picked_path(req.response())? else { return Ok(None) };
-                    Ok::<_, anyhow::Error>(Some(crate::setup::import(&path)?))
+                    Ok::<_, anyhow::Error>(Some(crate::setup::preview(&path)?))
                 },
                 |app, r| match r {
-                    Ok(Some(sum)) => {
-                        app.toast(sum.message(), false);
-                        app.load_config();
-                        app.reload_daemon();
+                    Ok(Some(plan)) if plan.is_empty() => app.toast(plan.text(), false),
+                    Ok(Some(plan)) => {
+                        let body = format!(
+                            "{}\n\n+ added   ~ changed   ! needs your attention   × can't be changed this way",
+                            plan.text()
+                        );
+                        app.ask("Import set-up: these changes will be made", &body, "Apply", move |app| {
+                            app.run(async move { crate::setup::apply(&plan).await }, |app, r| match r {
+                                Ok(()) => {
+                                    app.toast("Set-up imported.", false);
+                                    app.load_config();
+                                    app.reload_daemon();
+                                }
+                                Err(e) => app.toast(format!("Import failed: {e:#}"), true),
+                            });
+                        });
                     }
                     Ok(None) => {}
                     Err(e) => app.toast(format!("Import failed: {e:#}"), true),
@@ -1193,6 +1218,25 @@ fn wire(app: &Rc<App>, ui: &MainWindow) {
         ui.on_tree_cancel(move || {
             *a.tree.borrow_mut() = None;
             a.ui().set_tree_open(false);
+        });
+    }
+
+    // ---- confirmation dialog
+    {
+        let a = app.clone();
+        ui.on_confirm_ok(move || {
+            a.ui().set_confirm_open(false);
+            let action = a.on_confirm.borrow_mut().take();
+            if let Some(f) = action {
+                f(&a);
+            }
+        });
+    }
+    {
+        let a = app.clone();
+        ui.on_confirm_cancel(move || {
+            a.ui().set_confirm_open(false);
+            a.on_confirm.borrow_mut().take();
         });
     }
 

@@ -87,39 +87,66 @@ pub fn export(path: &Path, include_folders: bool) -> Result<(usize, usize)> {
     Ok((cfg.accounts.len(), if include_folders { cfg.pairs.len() } else { 0 }))
 }
 
-/// What an import did, for display.
-#[derive(Debug, Default, PartialEq)]
-pub struct Summary {
-    pub accounts_added: Vec<String>,
-    pub accounts_existing: Vec<String>,
-    pub folders_added: Vec<String>,
-    pub folders_skipped: Vec<String>,
+/// One line of an import preview.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ItemKind {
+    /// Something new is added.
+    Add,
+    /// A setting changes; nothing else is needed.
+    Change,
+    /// A setting changes and the user must do something (sign in again) or
+    /// should expect a noticeable effect (the folder is compared afresh).
+    NeedsAction,
+    /// Can't be changed this way; left as it is.
+    Skipped,
 }
 
-impl Summary {
-    pub fn message(&self) -> String {
-        let mut parts = vec![];
-        let list = |v: &[String]| v.join(", ");
-        if !self.accounts_added.is_empty() {
-            parts.push(format!("Added account(s) {}: sign in to each to start.", list(&self.accounts_added)));
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub kind: ItemKind,
+    pub text: String,
+}
+
+/// What importing a set-up file would do. Nothing is written until
+/// [`apply`] is called with it.
+#[derive(Debug, Clone, Default)]
+pub struct Plan {
+    new_accounts: Vec<Account>,
+    changed_accounts: Vec<Account>,
+    new_pairs: Vec<SyncPair>,
+    changed_pairs: Vec<SyncPair>,
+    /// Accounts whose stored sign-in no longer fits (new client or e-mail).
+    sign_out: Vec<String>,
+    pub items: Vec<Item>,
+}
+
+impl Plan {
+    pub fn is_empty(&self) -> bool {
+        self.new_accounts.is_empty() && self.changed_accounts.is_empty() && self.new_pairs.is_empty() && self.changed_pairs.is_empty()
+    }
+
+    /// The preview as text, one change per line.
+    pub fn text(&self) -> String {
+        if self.items.is_empty() {
+            return "Nothing to change: this computer already has these settings.".into();
         }
-        if !self.accounts_existing.is_empty() {
-            parts.push(format!("Already set up: {}.", list(&self.accounts_existing)));
-        }
-        if !self.folders_added.is_empty() {
-            parts.push(format!(
-                "Added folder(s) {}, paused: check their settings, then resume them.",
-                list(&self.folders_added)
-            ));
-        }
-        if !self.folders_skipped.is_empty() {
-            parts.push(format!("Skipped folder(s) already synced here: {}.", list(&self.folders_skipped)));
-        }
-        if parts.is_empty() {
-            "Nothing to import.".into()
-        } else {
-            parts.join(" ")
-        }
+        self.items
+            .iter()
+            .map(|i| {
+                let mark = match i.kind {
+                    ItemKind::Add => "+",
+                    ItemKind::Change => "~",
+                    ItemKind::NeedsAction => "!",
+                    ItemKind::Skipped => "×",
+                };
+                format!("{mark} {}", i.text)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn push(&mut self, kind: ItemKind, text: impl Into<String>) {
+        self.items.push(Item { kind, text: text.into() });
     }
 }
 
@@ -133,79 +160,216 @@ fn unique(taken: impl Fn(&str) -> bool, base: &str) -> String {
     name
 }
 
-/// Work out what to add to `cfg` from a set-up file. Accounts that already
-/// exist (same client and e-mail) are reused; name clashes get a suffix.
-/// Folders already synced here (same local path) are skipped; the rest are
-/// added paused, so nothing syncs until the user has checked them.
-fn plan(cfg: &Config, text: &str, home: &Path) -> Result<(Vec<Account>, Vec<SyncPair>, Summary)> {
+fn show(v: &toml::Value) -> String {
+    match v {
+        toml::Value::String(s) if s.is_empty() => "(none)".into(),
+        toml::Value::String(s) => s.clone(),
+        toml::Value::Array(a) if a.is_empty() => "(none)".into(),
+        toml::Value::Array(a) => a.iter().map(show).collect::<Vec<_>>().join(", "),
+        other => other.to_string(),
+    }
+}
+
+fn table<T: Serialize>(v: &T) -> toml::Table {
+    toml::Table::try_from(v).unwrap_or_default()
+}
+
+/// Work out what importing `text` into `cfg` would do.
+///
+/// Accounts are matched by name, or by the same OAuth client and e-mail;
+/// folders by name, or by the same local folder. Existing ones are updated
+/// to the file's settings, except for things that can't change this way;
+/// new folders are added paused, so nothing syncs until they're checked.
+pub fn plan(cfg: &Config, text: &str, home: &Path) -> Result<Plan> {
     let f: SetupFile = toml::from_str(text).context("this is not a DriftFolderSync set-up file")?;
     if f.driftfoldersync_setup > FORMAT {
         bail!("this set-up file was made by a newer version of DriftFolderSync; please update first");
     }
-    let mut sum = Summary::default();
-    let mut accounts: Vec<Account> = vec![];
+    let mut plan = Plan::default();
     let mut rename = std::collections::HashMap::new();
-    for mut a in f.accounts {
-        let same = cfg.accounts.iter().find(|e| {
-            e.client_id == a.client_id && (e.email.eq_ignore_ascii_case(&a.email) || e.name == a.name)
+
+    for a in f.accounts {
+        let existing = cfg.account(&a.name).or_else(|| {
+            cfg.accounts.iter().find(|e| e.client_id == a.client_id && e.email.eq_ignore_ascii_case(&a.email))
         });
-        if let Some(e) = same {
-            rename.insert(a.name.clone(), e.name.clone());
-            sum.accounts_existing.push(e.name.clone());
+        let Some(e) = existing else {
+            let mut a = a;
+            let name = unique(|n| cfg.account(n).is_some() || plan.new_accounts.iter().any(|x| x.name == n), &a.name);
+            rename.insert(a.name.clone(), name.clone());
+            a.name = name.clone();
+            let who = if a.email.is_empty() { String::new() } else { format!(" ({})", a.email) };
+            plan.push(ItemKind::Add, format!("New account '{name}'{who}: sign in to it after importing."));
+            plan.new_accounts.push(a);
             continue;
+        };
+        rename.insert(a.name.clone(), e.name.clone());
+        let mut updated = a.clone();
+        updated.name = e.name.clone();
+        let mut changed = false;
+        let mut needs_sign_in = false;
+        if updated.client_id != e.client_id || updated.client_secret != e.client_secret {
+            changed = true;
+            needs_sign_in = true;
+            let what = if updated.client_id != e.client_id { "OAuth client ID (and secret)" } else { "OAuth client secret" };
+            plan.push(ItemKind::NeedsAction, format!("Account '{}': {what} changes — you'll need to sign in again.", e.name));
         }
-        let new = unique(|n| cfg.account(n).is_some() || accounts.iter().any(|x| x.name == n), &a.name);
-        rename.insert(a.name.clone(), new.clone());
-        a.name = new.clone();
-        accounts.push(a);
-        sum.accounts_added.push(new);
+        if !updated.email.is_empty() && !updated.email.eq_ignore_ascii_case(&e.email) {
+            changed = true;
+            needs_sign_in = true;
+            plan.push(
+                ItemKind::NeedsAction,
+                format!(
+                    "Account '{}': Google account changes from {} to {} — you'll need to sign in again, and its folders are compared afresh.",
+                    e.name,
+                    if e.email.is_empty() { "(unknown)" } else { &e.email },
+                    updated.email
+                ),
+            );
+        } else if updated.email.is_empty() {
+            updated.email = e.email.clone();
+        }
+        if updated.requests_per_second != e.requests_per_second || updated.request_burst != e.request_burst {
+            changed = true;
+            plan.push(ItemKind::Change, format!("Account '{}': API rate limit settings change.", e.name));
+        }
+        if needs_sign_in {
+            plan.sign_out.push(e.name.clone());
+        }
+        if changed {
+            plan.changed_accounts.push(updated);
+        }
     }
-    let mut pairs: Vec<SyncPair> = vec![];
+
     for mut p in f.pairs {
         p.local = from_portable(&p.local, home);
-        if cfg.pairs.iter().chain(&pairs).any(|e| e.local == p.local) {
-            sum.folders_skipped.push(p.name);
-            continue;
-        }
-        let Some(acct) = rename.get(&p.account) else {
+        let Some(acct) = rename.get(&p.account).cloned() else {
             bail!("folder '{}' refers to account '{}', which is not in the file", p.name, p.account);
         };
-        p.account = acct.clone();
-        p.name = unique(|n| cfg.pair(n).is_some() || pairs.iter().any(|x| x.name == n), &p.name);
-        p.paused = true;
-        sum.folders_added.push(p.name.clone());
-        pairs.push(p);
+        p.account = acct;
+        let existing = cfg.pair(&p.name).or_else(|| cfg.pairs.iter().find(|e| e.local == p.local));
+        let Some(e) = existing else {
+            if plan.new_pairs.iter().any(|x| x.local == p.local) {
+                plan.push(ItemKind::Skipped, format!("Folder '{}': {} is already used by another folder in the file.", p.name, p.local.display()));
+                continue;
+            }
+            p.name = unique(|n| cfg.pair(n).is_some() || plan.new_pairs.iter().any(|x| x.name == n), &p.name);
+            p.paused = true;
+            plan.push(
+                ItemKind::Add,
+                format!(
+                    "New folder '{}': {} ⇄ {}{} (added paused: check it, then resume).",
+                    p.name,
+                    p.local.display(),
+                    if p.shared_drive.is_empty() { "My Drive".to_string() } else { format!("shared drive {}", p.shared_drive) },
+                    p.remote
+                ),
+            );
+            plan.new_pairs.push(p);
+            continue;
+        };
+        // Field-by-field comparison of the two settings tables.
+        let mut updated = p.clone();
+        updated.name = e.name.clone();
+        updated.paused = e.paused; // pausing is this computer's business
+        if updated.files_on_demand != e.files_on_demand {
+            let to = if updated.files_on_demand { "files on demand" } else { "a full copy" };
+            plan.push(
+                ItemKind::Skipped,
+                format!(
+                    "Folder '{}': switching to {to} isn't possible by import yet (switching modes comes with editing support \
+                     for on-demand folders); left as it is.",
+                    e.name
+                ),
+            );
+            updated.files_on_demand = e.files_on_demand;
+        }
+        let (old, new) = (table(e), table(&updated));
+        let mut keys: Vec<&String> = old.keys().chain(new.keys()).collect();
+        keys.sort();
+        keys.dedup();
+        let mut changed = false;
+        let mut afresh = false;
+        for k in keys {
+            let (a, b) = (old.get(k), new.get(k));
+            if a == b {
+                continue;
+            }
+            changed = true;
+            let none = toml::Value::String(String::new());
+            let (a, b) = (show(a.unwrap_or(&none)), show(b.unwrap_or(&none)));
+            let label = k.replace('_', " ");
+            match k.as_str() {
+                "account" | "local" | "remote" | "shared_drive" => {
+                    afresh = true;
+                    plan.push(ItemKind::Change, format!("Folder '{}': {label} {a} → {b}", e.name));
+                }
+                "google_docs" | "symlinks" => plan.push(
+                    ItemKind::NeedsAction,
+                    format!(
+                        "Folder '{}': {label} {a} → {b} — the folder is compared again (files that match aren't transferred).",
+                        e.name
+                    ),
+                ),
+                _ => plan.push(ItemKind::Change, format!("Folder '{}': {label} {a} → {b}", e.name)),
+            }
+        }
+        if afresh {
+            plan.push(
+                ItemKind::NeedsAction,
+                format!(
+                    "Folder '{}' will point somewhere else, so its sync state starts afresh: both sides are compared and \
+                     whatever is missing on one side is copied, which can mean a large transfer. Nothing is deleted.",
+                    e.name
+                ),
+            );
+        }
+        if changed {
+            plan.changed_pairs.push(updated);
+        }
     }
-    Ok((accounts, pairs, sum))
+    Ok(plan)
 }
 
-/// Merge a set-up file into this computer's configuration.
-pub fn import(path: &Path) -> Result<Summary> {
+/// Preview importing the set-up file at `path`.
+pub fn preview(path: &Path) -> Result<Plan> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let cfg_path = Config::path();
     let cfg = if cfg_path.exists() { Config::load()? } else { Config::default() };
-    let (accounts, pairs, sum) = plan(&cfg, &text, &home())?;
-    if accounts.is_empty() && pairs.is_empty() {
-        return Ok(sum);
-    }
-    #[derive(Serialize)]
-    struct Add {
-        #[serde(rename = "account", skip_serializing_if = "Vec::is_empty")]
-        accounts: Vec<Account>,
-        #[serde(rename = "sync", skip_serializing_if = "Vec::is_empty")]
-        pairs: Vec<SyncPair>,
-    }
-    let mut out = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-    if !out.is_empty() && !out.ends_with('\n') {
+    plan(&cfg, &text, &home())
+}
+
+/// Carry out a previewed import.
+pub async fn apply(plan: &Plan) -> Result<()> {
+    let cfg_path = Config::path();
+    if !plan.new_accounts.is_empty() || !plan.new_pairs.is_empty() {
+        #[derive(Serialize)]
+        struct Add<'a> {
+            #[serde(rename = "account", skip_serializing_if = "<[_]>::is_empty")]
+            accounts: &'a [Account],
+            #[serde(rename = "sync", skip_serializing_if = "<[_]>::is_empty")]
+            pairs: &'a [SyncPair],
+        }
+        let mut out = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
         out.push('\n');
+        out.push_str(&toml::to_string_pretty(&Add { accounts: &plan.new_accounts, pairs: &plan.new_pairs })?);
+        let merged: Config = toml::from_str(&out)?;
+        merged.validate()?;
+        std::fs::create_dir_all(cfg_path.parent().unwrap())?;
+        config::write_atomic(&cfg_path, out.as_bytes())?;
     }
-    out.push('\n');
-    out.push_str(&toml::to_string_pretty(&Add { accounts, pairs })?);
-    let merged: Config = toml::from_str(&out)?;
-    merged.validate()?;
-    std::fs::create_dir_all(cfg_path.parent().unwrap())?;
-    config::write_atomic(&cfg_path, out.as_bytes())?;
-    Ok(sum)
+    for a in &plan.changed_accounts {
+        config::update_table("account", &a.name, a)?;
+    }
+    for p in &plan.changed_pairs {
+        config::update_table("sync", &p.name, p)?;
+    }
+    for name in &plan.sign_out {
+        crate::secrets::delete(name).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -258,26 +422,64 @@ name = "Other"
 account = "personal"
 local = "/srv/data"
 "#);
-        let (accts, pairs, sum) = plan(&laptop, &text, Path::new("/home/bob")).unwrap();
-        assert_eq!(accts.len(), 1);
-        assert_eq!(accts[0].name, "work");
-        assert_eq!(accts[0].client_secret, "s-1");
-        assert_eq!(sum.accounts_existing, vec!["personal"]);
-        assert_eq!(pairs.len(), 1);
-        assert_eq!(pairs[0].local, PathBuf::from("/home/bob/Work Drive"));
-        assert!(pairs[0].paused);
-        assert_eq!(pairs[0].symlinks, crate::config::SymlinkMode::Rclonelink);
-        assert_eq!(sum.folders_skipped, vec!["Elsewhere"]);
+        let plan = plan(&laptop, &text, Path::new("/home/bob")).unwrap();
+        assert_eq!(plan.new_accounts.len(), 1);
+        assert_eq!(plan.new_accounts[0].name, "work");
+        assert_eq!(plan.new_accounts[0].client_secret, "s-1");
+        assert!(plan.changed_accounts.is_empty(), "same client and e-mail: unchanged");
+        assert_eq!(plan.new_pairs.len(), 1);
+        assert_eq!(plan.new_pairs[0].local, PathBuf::from("/home/bob/Work Drive"));
+        assert!(plan.new_pairs[0].paused);
+        assert_eq!(plan.new_pairs[0].symlinks, crate::config::SymlinkMode::Rclonelink);
+        // "Elsewhere" matches the laptop's "Other" folder by local path and
+        // is updated (it only differs in name, which stays).
+        assert!(plan.changed_pairs.is_empty(), "{}", plan.text());
+        assert!(plan.sign_out.is_empty());
     }
 
     #[test]
-    fn name_clashes_get_a_suffix() {
-        let text = render(&cfg(SRC), false, Path::new("/home/alice")).unwrap();
-        assert!(!text.contains("[[sync]]"));
-        let here = cfg("[[account]]\nname = \"work\"\nclient_id = \"other\"\n");
-        let (accts, _, sum) = plan(&here, &text, Path::new("/home/bob")).unwrap();
-        assert_eq!(sum.accounts_added, vec!["work-2", "home"]);
-        assert_eq!(accts[0].client_id, "id-1");
+    fn existing_settings_are_updated_with_their_impact() {
+        let here = cfg(r#"
+[[account]]
+name = "work"
+email = "me@example.com"
+client_id = "old-id"
+
+[[sync]]
+name = "Work Drive"
+account = "work"
+local = "/home/bob/Work Drive"
+sync_interval = "5m"
+"#);
+        let mut src = cfg(SRC);
+        src.pairs[0].sync_interval = "1m".into();
+        src.pairs[0].files_on_demand = true;
+        src.pairs[0].remote = "/Elsewhere".into();
+        let text = render(&src, true, Path::new("/home/alice")).unwrap();
+        let plan = plan(&here, &text, Path::new("/home/bob")).unwrap();
+        let t = plan.text();
+        assert!(t.contains("! Account 'work': OAuth client ID (and secret) changes — you'll need to sign in again."), "{t}");
+        assert_eq!(plan.sign_out, vec!["work"]);
+        assert!(t.contains("~ Folder 'Work Drive': sync interval 5m → 1m"), "{t}");
+        assert!(t.contains("× Folder 'Work Drive': switching to files on demand"), "{t}");
+        assert!(t.contains("its sync state starts afresh"), "{t}");
+        let p = &plan.changed_pairs[0];
+        assert_eq!(p.sync_interval, "1m");
+        assert!(!p.files_on_demand, "mode switch is not applied by import");
+        assert!(!p.paused, "pausing stays as it was here");
+    }
+
+    #[test]
+    fn nothing_to_change() {
+        let src = cfg(SRC);
+        let text = render(&src, true, Path::new("/home/alice")).unwrap();
+        let mut here = src.clone();
+        for p in &mut here.pairs {
+            p.local = from_portable(&to_portable(&p.local, Path::new("/home/alice")), Path::new("/home/bob"));
+        }
+        let plan = plan(&here, &text, Path::new("/home/bob")).unwrap();
+        assert!(plan.is_empty(), "{}", plan.text());
+        assert!(plan.text().starts_with("Nothing to change"));
     }
 
     #[test]

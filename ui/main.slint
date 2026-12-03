@@ -863,6 +863,40 @@ component AboutPage inherits VerticalBox {
     }
 }
 
+// A question with a scrollable explanation, e.g. an import preview.
+component ConfirmDialog inherits Rectangle {
+    in property <string> title;
+    in property <string> body;
+    in property <string> ok-text;
+    callback ok();
+    callback cancel();
+    background: #00000080;
+    TouchArea { }   // modal: swallow clicks
+    Rectangle {
+        width: min(parent.width - 40px, 640px);
+        height: min(parent.height - 40px, inner.preferred-height);
+        background: Palette.background;
+        border-radius: 8px;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: #0006;
+        inner := VerticalBox {
+            Text { text: title; font-size: 18px; font-weight: 600; }
+            ScrollView {
+                vertical-stretch: 1;
+                min-height: min(body-text.preferred-height, 120px);
+                preferred-height: body-text.preferred-height;
+                body-text := Text { text: body; wrap: word-wrap; width: parent.width - 16px; }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: "Cancel"; clicked => { root.cancel(); } }
+                Button { text: ok-text; primary: true; clicked => { root.ok(); } }
+            }
+        }
+    }
+}
+
 component InstallDialog inherits Rectangle {
     in property <string> from;
     callback install();
@@ -1016,6 +1050,12 @@ export component MainWindow inherits Window {
     callback uninstall-app();
     callback install-app();
     callback decline-install();
+    in property <bool> confirm-open;
+    in property <string> confirm-title;
+    in property <string> confirm-body;
+    in property <string> confirm-ok-text;
+    callback confirm-ok();
+    callback confirm-cancel();
     in property <[FmLine]> fm-lines;
     in property <bool> fm-installed;
     in property <string> fm-result;
@@ -1180,6 +1220,16 @@ export component MainWindow inherits Window {
                 }
             }
         }
+    }
+
+    if confirm-open: ConfirmDialog {
+        width: parent.width;
+        height: parent.height;
+        title: confirm-title;
+        body: confirm-body;
+        ok-text: confirm-ok-text;
+        ok => { root.confirm-ok(); }
+        cancel => { root.confirm-cancel(); }
     }
 
     if install-open: InstallDialog {
