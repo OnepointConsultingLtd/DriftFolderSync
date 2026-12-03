@@ -899,20 +899,25 @@ component ConfirmDialog inherits Rectangle {
     callback cancel();
     background: #00000080;
     TouchArea { }   // modal: swallow clicks
+    // Sized from the window, so it resizes with it; the text scrolls inside.
     Rectangle {
         width: min(parent.width - 40px, 640px);
-        height: min(parent.height - 40px, inner.preferred-height);
+        height: min(parent.height - 40px, 600px);
         background: Palette.background;
         border-radius: 8px;
         drop-shadow-blur: 16px;
         drop-shadow-color: #0006;
-        inner := VerticalBox {
-            Text { text: title; font-size: 18px; font-weight: 600; }
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            Text { text: title; font-size: 18px; font-weight: 600; wrap: word-wrap; }
             ScrollView {
                 vertical-stretch: 1;
-                min-height: min(body-text.preferred-height, 120px);
-                preferred-height: body-text.preferred-height;
-                body-text := Text { text: body; wrap: word-wrap; width: parent.width - 16px; }
+                horizontal-scrollbar-policy: always-off;
+                VerticalLayout {
+                    padding-right: 12px;
+                    Text { text: body; wrap: word-wrap; }
+                }
             }
             HorizontalLayout {
                 spacing: 8px;
