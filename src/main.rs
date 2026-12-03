@@ -172,8 +172,14 @@ enum AccountCmd {
     },
     /// Sign in with the browser.
     Login { name: String },
-    /// Sign out and revoke access.
-    Logout { name: String },
+    /// Sign out on this computer.
+    Logout {
+        name: String,
+        /// Also remove the app's access to the account at Google, which signs
+        /// it out on every computer using the same OAuth client.
+        #[arg(long)]
+        revoke_everywhere: bool,
+    },
     /// List accounts and whether they are signed in.
     List,
 }
@@ -265,6 +271,7 @@ async fn run(cmd: Cmd) -> Result<()> {
         Cmd::Daemon { no_tray } => {
             install::startup_migration()?;
             install::ensure_command_link();
+            install::ensure_icon();
             integration::refresh_if_installed();
             daemon::run(no_tray).await
         }
@@ -439,9 +446,13 @@ async fn account_cmd(a: AccountCmd) -> Result<()> {
             }
             Ok(())
         }
-        AccountCmd::Logout { name } => {
-            accounts::logout(&name).await?;
-            println!("Signed out of '{name}'.");
+        AccountCmd::Logout { name, revoke_everywhere } => {
+            accounts::logout(&name, revoke_everywhere).await?;
+            if revoke_everywhere {
+                println!("Signed out of '{name}' and removed DriftFolderSync's access at Google (all computers).");
+            } else {
+                println!("Signed out of '{name}' on this computer.");
+            }
             Ok(())
         }
         AccountCmd::List => {

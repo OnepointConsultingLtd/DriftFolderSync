@@ -65,6 +65,8 @@ export struct AccountRow {
     client-id: string,
     client-secret: string,
     signed-in: bool,
+    // Signed in, but Google rejected the sign-in (expired or revoked).
+    expired: bool,
     folders: int,
 }
 
@@ -571,6 +573,7 @@ component AccountsPage inherits VerticalBox {
     in property <bool> busy;
     callback sign-in(string);
     callback sign-out(string);
+    callback revoke(string);
     callback remove(string);
     callback add(string, string, string, string);
     callback open-url(string);
@@ -600,14 +603,15 @@ component AccountsPage inherits VerticalBox {
             spacing: 12px;
             for a in accounts: Card {
                 HorizontalBox {
-                    StatusDot { kind: a.signed-in ? 0 : 5; y: 8px; }
+                    StatusDot { kind: a.expired || !a.signed-in ? 5 : 0; y: 8px; }
                     VerticalLayout {
                         horizontal-stretch: 1;
                         Text { text: a.name; font-weight: 600; font-size: 15px; }
-                        Hint { text: (a.email == "" ? "e-mail not yet known" : a.email) + "  ·  " + (a.signed-in ? "signed in" : "not signed in") + "  ·  " + a.folders + " folder(s)"; }
+                        Hint { text: (a.email == "" ? "e-mail not yet known" : a.email) + "  ·  " + (a.expired ? "sign-in expired or withdrawn: sign in again" : a.signed-in ? "signed in" : "not signed in") + "  ·  " + a.folders + " folder(s)"; }
                     }
                     Button { text: a.signed-in ? "Sign in again…" : "Sign in…"; enabled: !busy; clicked => { root.sign-in(a.name); } }
                     Button { text: "Sign out"; enabled: a.signed-in && !busy; clicked => { root.sign-out(a.name); } }
+                    Button { text: "Remove access…"; enabled: a.signed-in && !busy; clicked => { root.revoke(a.name); } }
                     Button { text: "Remove"; enabled: a.folders == 0 && !busy; clicked => { root.remove(a.name); } }
                 }
             }
@@ -1034,6 +1038,7 @@ export component MainWindow inherits Window {
     callback pause(string, bool);
     callback allow-deletes(string);
     callback sign-in(string);
+    callback revoke-account(string);
     callback sign-out(string);
     callback export-setup();
     callback import-setup();
@@ -1121,6 +1126,7 @@ export component MainWindow inherits Window {
                 busy: signing-in;
                 sign-in(a) => { root.sign-in(a); }
                 sign-out(a) => { root.sign-out(a); }
+                revoke(a) => { root.revoke-account(a); }
                 remove(a) => { root.remove-account(a); }
                 add(n, e, i, s) => { root.add-account(n, e, i, s); }
                 open-url(u) => { root.open-url(u); }

@@ -351,6 +351,7 @@ impl App {
                 client_id: ss(&a.client_id),
                 client_secret: ss(&a.client_secret),
                 signed_in: false,
+                expired: false,
                 folders: cfg.pairs.iter().filter(|p| p.account == a.name).count() as i32,
             })
             .collect();
@@ -647,6 +648,19 @@ pub fn run(rt: Handle) -> Result<()> {
                         .filter(|r| r.state_kind == 4 || r.state_kind == 5 || r.blocked_deletes > 0)
                         .count();
                     ui.set_problem_count(problems as i32);
+                    // Accounts whose folders report a rejected sign-in.
+                    let expired: std::collections::HashSet<String> =
+                        rows.iter().filter(|r| r.state_kind == 5).map(|r| r.account.to_string()).collect();
+                    let accounts = ui.get_accounts();
+                    for i in 0..accounts.row_count() {
+                        if let Some(mut a) = accounts.row_data(i) {
+                            let e = expired.contains(a.name.as_str());
+                            if a.expired != e {
+                                a.expired = e;
+                                accounts.set_row_data(i, a);
+                            }
+                        }
+                    }
                     ui.set_statuses(model(rows));
                 });
                 if alive.is_err() {
@@ -749,13 +763,36 @@ fn wire(app: &Rc<App>, ui: &MainWindow) {
     {
         let a = app.clone();
         ui.on_sign_out(move |n| {
-            if !a.confirmed(&format!("signout:{n}"), "Press “Sign out” again to confirm. Folders using this account will stop syncing.") {
+            if !a.confirmed(
+                &format!("signout:{n}"),
+                "Press “Sign out” again to confirm. Folders using this account stop syncing on this computer; other computers are not affected.",
+            ) {
                 return;
             }
             let n = n.to_string();
-            a.run(async move { accounts::logout(&n).await }, |app, r| match r {
+            a.run(async move { accounts::logout(&n, false).await }, |app, r| match r {
                 Ok(()) => {
-                    app.toast("Signed out.", false);
+                    app.toast("Signed out on this computer.", false);
+                    app.load_config();
+                    app.reload_daemon();
+                }
+                Err(e) => app.toast(format!("{e:#}"), true),
+            });
+        });
+    }
+    {
+        let a = app.clone();
+        ui.on_revoke_account(move |n| {
+            if !a.confirmed(
+                &format!("revoke:{n}"),
+                "Press “Remove access…” again to confirm. This withdraws DriftFolderSync's access to the account at Google and signs it out on EVERY computer that uses it.",
+            ) {
+                return;
+            }
+            let n = n.to_string();
+            a.run(async move { accounts::logout(&n, true).await }, |app, r| match r {
+                Ok(()) => {
+                    app.toast("Access removed at Google; signed out on all computers.", false);
                     app.load_config();
                     app.reload_daemon();
                 }
@@ -772,7 +809,7 @@ fn wire(app: &Rc<App>, ui: &MainWindow) {
             let name = n.to_string();
             match config::remove_table("account", &name) {
                 Ok(()) => {
-                    a.run(async move { accounts::logout(&name).await }, |app, _| {
+                    a.run(async move { accounts::logout(&name, false).await }, |app, _| {
                         app.toast("Account removed.", false);
                         app.load_config();
                         app.reload_daemon();
@@ -1415,6 +1452,7 @@ fn startup_checks(app: &Rc<App>) {
         );
     }
     install::ensure_command_link();
+    install::ensure_icon();
     crate::integration::refresh_if_installed();
     show_integration(&ui);
     let integration = install::integration();
@@ -1563,8 +1601,8 @@ mod demo {
         ui.set_current_folder(f.clone());
         ui.set_account_names(model(vec![ss("work"), ss("personal")]));
         ui.set_accounts(model(vec![
-            AccountRow { name: ss("work"), email: ss("alex@example.com"), client_id: ss(""), client_secret: ss(""), signed_in: true, folders: 2 },
-            AccountRow { name: ss("personal"), email: ss("alex@example.org"), client_id: ss(""), client_secret: ss(""), signed_in: true, folders: 1 },
+            AccountRow { name: ss("work"), email: ss("alex@example.com"), client_id: ss(""), client_secret: ss(""), signed_in: true, expired: false, folders: 2 },
+            AccountRow { name: ss("personal"), email: ss("alex@example.org"), client_id: ss(""), client_secret: ss(""), signed_in: true, expired: false, folders: 1 },
         ]));
         ui.set_log_text(ss("2026-11-27T11:42:07Z  INFO Uploaded: Reports/Q4 summary.xlsx\n2026-11-27T11:42:09Z  INFO 0 actions"));
         if let Some(p) = std::env::var("DRIFTFOLDERSYNC_DEMO_PAGE").ok().and_then(|p| p.parse().ok()) {

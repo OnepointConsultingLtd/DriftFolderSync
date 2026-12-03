@@ -27,8 +27,9 @@ pub async fn login(name: &str) -> Result<String> {
     let about = client.about().await?;
     let email = about.user.email_address;
     if !acct.email.is_empty() && !acct.email.eq_ignore_ascii_case(&email) {
+        // Only forget it: revoking would also end that account's sign-in on
+        // other computers that share this OAuth client.
         secrets::delete(&acct.name).await?;
-        let _ = auth::revoke(&http, &refresh).await;
         bail!(
             "you signed in as {email}, but account '{}' expects {}. Please sign in again with the right Google account.",
             acct.name,
@@ -41,11 +42,16 @@ pub async fn login(name: &str) -> Result<String> {
     Ok(email)
 }
 
-pub async fn logout(name: &str) -> Result<()> {
-    let cfg = Config::load()?;
-    if let Some(tok) = secrets::load(name).await? {
-        let http = crate::daemon::http_client(&cfg)?;
-        let _ = auth::revoke(&http, &tok).await;
+/// Sign out on this computer. With `revoke_everywhere`, also withdraw the
+/// app's access at Google: that ends the sign-in on *every* computer that
+/// uses this OAuth client for the account, so it is never the default.
+pub async fn logout(name: &str, revoke_everywhere: bool) -> Result<()> {
+    if revoke_everywhere {
+        let cfg = Config::load()?;
+        if let Some(tok) = secrets::load(name).await? {
+            let http = crate::daemon::http_client(&cfg)?;
+            auth::revoke(&http, &tok).await.context("Google did not accept the request to remove access")?;
+        }
     }
     secrets::delete(name).await
 }

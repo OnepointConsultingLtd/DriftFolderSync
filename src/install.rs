@@ -108,6 +108,18 @@ pub fn ensure_command_link() {
     }
 }
 
+/// Make sure our icon is in the user's icon theme under the app ID, which
+/// the tray, notifications and menu entries refer to. AppImageLauncher, for
+/// example, installs it under a different name.
+pub fn ensure_icon() {
+    let path = icon_file();
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(ICON_SVG) {
+        if std::fs::create_dir_all(path.parent().unwrap()).is_ok() && std::fs::write(&path, ICON_SVG).is_ok() {
+            info!("installed the app icon at {}", path.display());
+        }
+    }
+}
+
 /// Point `link` at `me` unless something else owns that name. True if changed.
 fn link_command(link: &Path, me: &Path) -> bool {
     match std::fs::read_link(link) {

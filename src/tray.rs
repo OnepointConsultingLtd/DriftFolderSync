@@ -72,12 +72,26 @@ impl ksni::Tray for DriftTray {
 
     fn icon_name(&self) -> String {
         match overall(&self.pairs) {
-            State::Idle => paths::APP_ID.into(),
+            // Our own icon is supplied as pixels (icon_pixmap): it may not be
+            // installed in the icon theme (e.g. under AppImageLauncher, which
+            // installs it under another name), and a name the tray can't
+            // find shows as an empty space.
+            State::Idle => String::new(),
             State::Syncing | State::Starting => "emblem-synchronizing".into(),
             State::Paused => "media-playback-pause".into(),
             State::Offline => "network-offline".into(),
             State::Error | State::AuthRequired => "dialog-warning".into(),
         }
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        const SIZES: [(i32, &[u8]); 4] = [
+            (22, include_bytes!("../data/icons/tray/22.argb")),
+            (32, include_bytes!("../data/icons/tray/32.argb")),
+            (48, include_bytes!("../data/icons/tray/48.argb")),
+            (64, include_bytes!("../data/icons/tray/64.argb")),
+        ];
+        SIZES.iter().map(|(s, d)| ksni::Icon { width: *s, height: *s, data: d.to_vec() }).collect()
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
