@@ -1735,6 +1735,18 @@ mod snapshot {
             ("5-preferences", Box::new(|ui| ui.set_page(3))),
             ("6-activity", Box::new(|ui| ui.set_page(4))),
             ("7-about", Box::new(|ui| ui.set_page(5))),
+            ("9-confirm", Box::new(|ui| {
+                ui.set_page(1);
+                let mut body = String::from("Everything now on this computer (79,123 files, 141.3 GiB) stays available offline.\n\n");
+                for i in 1..=12 {
+                    body.push_str(&format!("{i}. A long explanatory line that wraps over more than one row in the dialog so that the text has to scroll.\n"));
+                }
+                body.push_str("\nNot possible yet:\n• 3 file(s) have changes that aren't synced yet. Let the folder finish syncing (or resume it), then try again.");
+                ui.set_confirm_title(ss("Switch to files on demand: BK"));
+                ui.set_confirm_body(ss(body));
+                ui.set_confirm_ok_text(ss("OK"));
+                ui.set_confirm_open(true);
+            })),
             ("8-tree", Box::new(|ui| {
                 ui.set_page(1);
                 ui.set_tree_rows(model(vec![
