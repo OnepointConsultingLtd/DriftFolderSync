@@ -1747,6 +1747,28 @@ mod snapshot {
                 ui.set_confirm_ok_text(ss("OK"));
                 ui.set_confirm_open(true);
             })),
+            ("10-confirm-small", Box::new(|ui| {
+                ui.window().set_size(slint::LogicalSize::new(560.0, 420.0));
+                ui.set_page(1);
+                let mut body = String::from("Everything now on this computer stays available offline.\n\n");
+                for i in 1..=8 {
+                    body.push_str(&format!("{i}. A long explanatory line that wraps over more than one row in a narrow window.\n"));
+                }
+                ui.set_confirm_title(ss("Switch to files on demand: BK"));
+                ui.set_confirm_body(ss(body));
+                ui.set_confirm_ok_text(ss("Switch"));
+                ui.set_confirm_open(true);
+            })),
+            ("11-install-small", Box::new(|ui| {
+                ui.set_confirm_open(false);
+                ui.set_install_from(ss("/tmp/.mount_DriftFolderSync-0.1.8-x86_64.AppImage/usr/bin/driftfoldersync-qt"));
+                ui.set_install_open(true);
+            })),
+            ("12-toast-long", Box::new(|ui| {
+                ui.set_install_open(false);
+                ui.set_toast(ss("Could not start the sync service: the folder /home/simonb/Documents/Some Very Long Folder Name/Nested/Deeper is not accessible: permission denied (os error 13). Check its permissions and try again."));
+                ui.set_toast_error(true);
+            })),
             ("8-tree", Box::new(|ui| {
                 ui.set_page(1);
                 ui.set_tree_rows(model(vec![
