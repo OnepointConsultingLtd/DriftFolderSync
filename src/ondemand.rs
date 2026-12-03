@@ -666,6 +666,7 @@ pub fn cache_dir(pair: &str) -> PathBuf {
 
 async fn root_id(env: &Env, top: &str) -> Result<String> {
     let name = &env.cfg.name;
+    crate::engine::reset_if_moved(&env.db, &env.cfg)?;
     if let Some(id) = env.db.get_kv(name, "root_id")? {
         let f = env.drive.get(&id).await?;
         if f.trashed {

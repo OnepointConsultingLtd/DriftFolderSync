@@ -184,6 +184,24 @@ fn remove_stray_rclonelinks(db: &Db, pair: &str, root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// If a folder now points somewhere else (another account, cloud folder or
+/// local path), its sync records describe the old place: comparing them
+/// with the new one could look like mass deletions. Start afresh instead.
+/// Folders synced before this check existed just record where they are.
+pub(crate) fn reset_if_moved(db: &Db, cfg: &SyncPair) -> Result<()> {
+    let here = format!("{}|{}|{}|{}", cfg.account, cfg.shared_drive, cfg.remote, cfg.local.display());
+    match db.get_kv(&cfg.name, "location")? {
+        Some(was) if was == here => {}
+        Some(was) => {
+            warn!(pair = %cfg.name, "folder now points elsewhere ({was} → {here}); starting its sync state afresh");
+            db.clear_pair(&cfg.name)?;
+            db.set_kv(&cfg.name, "location", &here)?;
+        }
+        None => db.set_kv(&cfg.name, "location", &here)?,
+    }
+    Ok(())
+}
+
 impl Engine {
     async fn init(env: Arc<Env>) -> Result<Self> {
         let cfg = &env.cfg;
@@ -219,6 +237,7 @@ impl Engine {
             None => drive.get("root").await?.id,
         };
         let mapping = Mapping { docs: cfg.google_docs, symlinks: cfg.symlinks };
+        reset_if_moved(&env.db, cfg)?;
         let stored_root = env.db.get_kv(&name, "root_id")?;
         let root_id = match &stored_root {
             // Once synced, the cloud folder is identified by its ID, never
@@ -1897,6 +1916,27 @@ async fn download(
 mod stray_tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn pointing_a_folder_elsewhere_starts_afresh() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Db::open(&d.path().join("s.db")).unwrap();
+        let mut cfg = crate::accounts::new_pair("p", "acct", d.path(), "/Docs").unwrap();
+        let entry = Entry { kind: Kind::File, remote_id: "r".into(), size: 1, mtime_ns: 1, inode: 1, md5: None, remote_fp: String::new() };
+        db.apply("p", &[Op::PutEntry("a.txt".into(), entry)]).unwrap();
+        // A folder from before the check: its location is just recorded.
+        reset_if_moved(&db, &cfg).unwrap();
+        assert_eq!(db.load_entries("p").unwrap().len(), 1);
+        reset_if_moved(&db, &cfg).unwrap();
+        assert_eq!(db.load_entries("p").unwrap().len(), 1, "unchanged: kept");
+        cfg.local = d.path().join("elsewhere");
+        reset_if_moved(&db, &cfg).unwrap();
+        assert!(db.load_entries("p").unwrap().is_empty(), "moved: old records dropped");
+        cfg.remote = "/Other".into();
+        db.set_kv("p", "root_id", "x").unwrap();
+        reset_if_moved(&db, &cfg).unwrap();
+        assert!(db.get_kv("p", "root_id").unwrap().is_none(), "a new cloud folder is resolved again");
+    }
 
     #[test]
     fn removes_only_unmodified_stray_rclonelinks() {
