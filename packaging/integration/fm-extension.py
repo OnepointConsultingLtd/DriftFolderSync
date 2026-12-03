@@ -14,7 +14,7 @@ gi.require_version("__FM__", "__FM_VERSION__")
 from gi.repository import Gio, GLib, GObject, __FM__  # noqa: E402
 
 XATTR = "user.driftfoldersync.state"
-EMBLEMS = {"cloud": "driftfoldersync-cloud", "local": "driftfoldersync-local"}
+EMBLEMS = {"cloud": "driftfoldersync-cloud", "local": "driftfoldersync-local", "syncing": "driftfoldersync-syncing"}
 COMMAND = "__COMMAND__"
 
 

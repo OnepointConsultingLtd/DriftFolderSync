@@ -419,10 +419,10 @@ component FoldersPage inherits HorizontalBox {
                         label: "Files on demand";
                         hint: current.is-new
                             ? (current.on-demand
-                                ? "Shows the whole cloud folder but downloads a file only when it's opened. Read-only for now (editing is coming); the folder on this computer must be empty."
+                                ? "Shows the whole cloud folder but downloads a file only when it's opened. Changes are uploaded when you save. The folder on this computer must be empty."
                                 : "Off: everything is copied to this computer and kept in sync both ways.")
                             : (current.on-demand
-                                ? "This folder downloads files when they're opened (read-only for now)."
+                                ? "This folder downloads files when they're opened."
                                 : "Everything is kept on this computer.") + " Switching an existing folder comes with editing support.";
                         Switch { checked <=> current.on-demand; enabled: current.is-new; }
                     }

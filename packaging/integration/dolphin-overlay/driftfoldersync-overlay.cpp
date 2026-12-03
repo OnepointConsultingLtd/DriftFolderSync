@@ -57,6 +57,9 @@ public:
         if (state == "local") {
             return {QStringLiteral("driftfoldersync-local")};
         }
+        if (state == "syncing") {
+            return {QStringLiteral("driftfoldersync-syncing")};
+        }
         return {};
     }
 

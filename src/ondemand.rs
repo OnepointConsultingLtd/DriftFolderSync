@@ -20,8 +20,9 @@ use std::time::{Duration, SystemTime};
 use anyhow::{anyhow, bail, Context, Result};
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner, MountOption,
-    OpenAccMode, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatx,
-    ReplyXattr, Request, SessionACL, StatxMask, IoctlFlags, ReplyIoctl,
+    OpenAccMode, OpenFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen,
+    ReplyStatx, ReplyWrite, ReplyXattr, Request, SessionACL, StatxMask, IoctlFlags, ReplyIoctl, RenameFlags,
+    TimeOrNow, BsdFileFlags, Owner, WriteFlags,
 };
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -35,9 +36,13 @@ use crate::localfs;
 use crate::status::State;
 use crate::tree::{self, Mapping, RemoteTree};
 
+#[path = "ondemand_edit.rs"]
+mod edit;
+
 const TTL: Duration = Duration::from_secs(1);
 /// Extended attribute through which file managers read a file's state:
-/// "cloud" (not downloaded) or "local" (available on this computer).
+/// "cloud" (not downloaded), "local" (available on this computer) or
+/// "syncing" (changed here, not uploaded yet).
 pub const STATE_XATTR: &str = "user.driftfoldersync.state";
 const ROOT_INO: u64 = 1;
 /// Thumbnailers may download images and PDFs up to this size.
@@ -136,7 +141,27 @@ impl Inodes {
         self.by_ino.insert(i, id.to_string());
         i
     }
+    /// `old` now has Drive ID `new` (uploaded, or saved over another file):
+    /// the kernel keeps using `old`'s inode for it.
+    fn rekey(&mut self, old: &str, new: &str) {
+        if let Some(i) = self.by_id.remove(old) {
+            if let Some(j) = self.by_id.insert(new.to_string(), i) {
+                self.by_ino.remove(&j);
+            }
+            self.by_ino.insert(i, new.to_string());
+        }
+    }
 }
+
+/// What an inode refers to.
+enum Node {
+    Root,
+    Remote(DriveFile, Kind),
+    /// Created here, not uploaded yet.
+    New(edit::NewFile),
+}
+
+const WRITER: FileHandle = FileHandle(1);
 
 pub struct Shared {
     name: String,
@@ -155,6 +180,18 @@ pub struct Shared {
     heads: Mutex<HashMap<String, (String, Arc<Vec<u8>>)>>,
     uid: u32,
     gid: u32,
+    /// Local changes not uploaded yet.
+    edits: Mutex<edit::Edits>,
+    /// The folder's exclude rules: matching new files are never uploaded.
+    filter: localfs::Filter,
+    host: String,
+    settle: Duration,
+    uploads: mpsc::UnboundedSender<String>,
+    paused: std::sync::atomic::AtomicBool,
+    db: Arc<crate::db::Db>,
+    notifier: crate::notify::Notifier,
+    /// `delete = "never"`: deleting is refused rather than done in the cloud.
+    no_delete: bool,
 }
 
 impl Shared {
@@ -166,8 +203,12 @@ impl Shared {
         self.cache.join(format!("{id}.fp"))
     }
 
-    /// True if the cached content is the cloud's current version.
+    /// True if the cache holds the content to show: the cloud's current
+    /// version, or local changes not uploaded yet.
     fn cached(&self, f: &DriveFile) -> bool {
+        if self.edits.lock().unwrap().has_local(&f.id) {
+            return true;
+        }
         std::fs::read_to_string(self.fp_file(&f.id)).is_ok_and(|fp| fp == tree::remote_fp(f, Kind::File))
             && self.cache_file(&f.id).exists()
     }
@@ -219,6 +260,9 @@ impl Shared {
 
     /// Drop the cached copy of `f`; returns the bytes freed, if any.
     fn evict(&self, f: &DriveFile) -> Option<u64> {
+        if self.edits.lock().unwrap().has_local(&f.id) {
+            return None; // changes not uploaded yet stay
+        }
         let lock = self.downloads.lock().unwrap().entry(f.id.clone()).or_default().clone();
         let _g = lock.lock().unwrap();
         let path = self.cache_file(&f.id);
@@ -255,25 +299,97 @@ impl Shared {
         }
     }
 
-    fn attr_of(&self, ino: u64, id: &str) -> Option<FileAttr> {
+    fn node(&self, key: &str) -> Option<Node> {
+        if let Some(n) = self.edits.lock().unwrap().new.get(key) {
+            return Some(Node::New(n.clone()));
+        }
         let tree = self.tree.read().unwrap();
-        let (kind, size, mtime, cached) = if id == tree.root {
-            (Kind::Dir, 0, 0, false)
+        if key == tree.root {
+            return Some(Node::Root);
+        }
+        let f = tree.get(key)?;
+        let (_, kind) = tree.path_of(key).and_then(|p| tree.by_path(p))?;
+        Some(Node::Remote(f.clone(), kind))
+    }
+
+    fn node_of(&self, ino: INodeNo) -> Result<(String, Node), Errno> {
+        let key = self.id_of(ino).ok_or(Errno::ENOENT)?;
+        let n = self.node(&key).ok_or(Errno::ENOENT)?;
+        Ok((key, n))
+    }
+
+    /// Local path of a folder ("" for the top), if `id` is one.
+    fn folder_rel(tree: &RemoteTree, id: &str) -> Option<String> {
+        if id == tree.root {
+            return Some(String::new());
+        }
+        let p = tree.path_of(id)?;
+        matches!(tree.by_path(p), Some((_, Kind::Dir))).then(|| p.clone())
+    }
+
+    fn join(base: &str, name: &str) -> String {
+        if base.is_empty() {
+            name.to_string()
         } else {
-            let f = tree.get(id)?;
-            let (_, kind) = tree.by_path(tree.path_of(id)?)?;
-            match kind {
+            format!("{base}/{name}")
+        }
+    }
+
+    /// The item called `name` in folder `parent`.
+    fn child(&self, parent: &str, name: &str) -> Option<String> {
+        if let Some((k, _)) = self.edits.lock().unwrap().new.iter().find(|(_, n)| n.parent == parent && n.name == name) {
+            return Some(k.clone());
+        }
+        let tree = self.tree.read().unwrap();
+        let rel = Self::join(&Self::folder_rel(&tree, parent)?, name);
+        tree.by_path(&rel).map(|(f, _)| f.id.clone())
+    }
+
+    fn is_folder(&self, key: &str) -> bool {
+        Self::folder_rel(&self.tree.read().unwrap(), key).is_some()
+    }
+
+    /// True if folder `id` has nothing in it at all (including items not
+    /// shown here, such as unsupported documents).
+    fn folder_empty(&self, id: &str) -> bool {
+        self.tree.read().unwrap().descendants(id).is_empty() && !self.edits.lock().unwrap().new.values().any(|n| n.parent == id)
+    }
+
+    /// Would a new file called `name` in `parent` be excluded from syncing?
+    fn excluded(&self, parent: &str, name: &str) -> bool {
+        if name.ends_with(tree::RCLONELINK) {
+            return true;
+        }
+        let rel = Self::folder_rel(&self.tree.read().unwrap(), parent).map(|b| Self::join(&b, name)).unwrap_or_default();
+        self.filter.excluded(&rel, false)
+    }
+
+    fn local_len(&self, key: &str) -> u64 {
+        std::fs::metadata(self.cache_file(key)).map(|m| m.len()).unwrap_or(0)
+    }
+
+    fn attr_of(&self, ino: u64, key: &str) -> Option<FileAttr> {
+        let (kind, size, mtime, local) = match self.node(key)? {
+            Node::Root => (Kind::Dir, 0, 0, false),
+            Node::New(n) => (Kind::File, self.local_len(key), n.mtime_ns, true),
+            Node::Remote(f, kind) => match kind {
                 Kind::Dir => (kind, 0, f.mtime_ns(), false),
-                Kind::Link | Kind::Export => (kind, self.link_contents(f).len() as u64, f.mtime_ns(), true),
-                Kind::File | Kind::Symlink => (kind, f.size_u64(), f.mtime_ns(), self.cached(f)),
-            }
+                Kind::Link | Kind::Export => (kind, self.link_contents(&f).len() as u64, f.mtime_ns(), true),
+                Kind::File | Kind::Symlink => {
+                    let dirty = self.edits.lock().unwrap().dirty.get(key).map(|d| d.mtime_ns);
+                    match dirty {
+                        Some(m) => (kind, self.local_len(key), m, true),
+                        None => (kind, f.size_u64(), f.mtime_ns(), self.cached(&f)),
+                    }
+                }
+            },
         };
         let t = Self::time(mtime);
         Some(FileAttr {
             ino: INodeNo(ino),
             size,
             // Only what is really stored locally, as for sparse files.
-            blocks: if cached { size.div_ceil(512) } else { 0 },
+            blocks: if local { size.div_ceil(512) } else { 0 },
             atime: t,
             mtime: t,
             ctime: t,
@@ -293,16 +409,36 @@ impl Shared {
         })
     }
 
-    /// The item and its kind for an inode (None for the root).
+    /// The item and its kind for an inode (None for the root and for
+    /// files created here that aren't uploaded yet).
     fn item(&self, ino: INodeNo) -> Result<Option<(DriveFile, Kind)>, Errno> {
-        let id = self.id_of(ino).ok_or(Errno::ENOENT)?;
-        let tree = self.tree.read().unwrap();
-        if id == tree.root {
-            return Ok(None);
+        match self.node_of(ino)?.1 {
+            Node::Remote(f, k) => Ok(Some((f, k))),
+            _ => Ok(None),
         }
-        let f = tree.get(&id).ok_or(Errno::ENOENT)?;
-        let (_, kind) = tree.path_of(&id).and_then(|p| tree.by_path(p)).ok_or(Errno::ENOENT)?;
-        Ok(Some((f.clone(), kind)))
+    }
+
+    /// Make sure the cache holds `f`'s content before changing it.
+    fn ensure_local(&self, f: &DriveFile, who: &str) -> Result<(), Errno> {
+        if self.cached(f) {
+            return Ok(());
+        }
+        self.fetch(f, who).map_err(|e| {
+            warn!(pair = %self.name, "could not download '{}' to edit it: {e:#}", f.name);
+            Errno::EIO
+        })
+    }
+
+    fn entry(&self, key: &str, reply: ReplyEntry) {
+        let ino = self.inodes.lock().unwrap().ino(key);
+        match self.attr_of(ino, key) {
+            Some(a) => reply.entry(&TTL, &a, Generation(0)),
+            None => reply.error(Errno::EIO),
+        }
+    }
+
+    fn queue_upload(&self, key: &str) {
+        let _ = self.uploads.send(key.to_string());
     }
 }
 
@@ -379,19 +515,8 @@ impl Filesystem for OnDemandFs {
         let s = &self.0;
         let Some(pid) = s.id_of(parent) else { return reply.error(Errno::ENOENT) };
         let Some(name) = name.to_str() else { return reply.error(Errno::ENOENT) };
-        let id = {
-            let tree = s.tree.read().unwrap();
-            let base = if pid == tree.root { Some(String::new()) } else { tree.path_of(&pid).cloned() };
-            let Some(base) = base else { return reply.error(Errno::ENOENT) };
-            let rel = if base.is_empty() { name.to_string() } else { format!("{base}/{name}") };
-            match tree.by_path(&rel) {
-                Some((f, _)) => f.id.clone(),
-                None => return reply.error(Errno::ENOENT),
-            }
-        };
-        let ino = s.inodes.lock().unwrap().ino(&id);
-        match s.attr_of(ino, &id) {
-            Some(a) => reply.entry(&TTL, &a, Generation(0)),
+        match s.child(&pid, name) {
+            Some(key) => s.entry(&key, reply),
             None => reply.error(Errno::ENOENT),
         }
     }
@@ -408,13 +533,13 @@ impl Filesystem for OnDemandFs {
     fn readdir(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
         let s = &self.0;
         let Some(id) = s.id_of(ino) else { return reply.error(Errno::ENOENT) };
-        let kids = {
-            let tree = s.tree.read().unwrap();
-            if id != tree.root && tree.path_of(&id).and_then(|p| tree.by_path(p)).map(|(_, k)| k) != Some(Kind::Dir) {
-                return reply.error(Errno::ENOTDIR);
-            }
-            tree.children(&id)
-        };
+        if !s.is_folder(&id) {
+            return reply.error(Errno::ENOTDIR);
+        }
+        let mut kids: Vec<(String, String, Kind)> = s.tree.read().unwrap().children(&id);
+        kids.extend(
+            s.edits.lock().unwrap().new.iter().filter(|(_, n)| n.parent == id).map(|(k, n)| (n.name.clone(), k.clone(), Kind::File)),
+        );
         let mut entries: Vec<(u64, FileType, String)> =
             vec![(ino.0, FileType::Directory, ".".into()), (ino.0, FileType::Directory, "..".into())];
         {
@@ -438,27 +563,57 @@ impl Filesystem for OnDemandFs {
 
     fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, _k: bool, reply: ReplyOpen) {
         let s = &self.0;
-        if flags.acc_mode() != OpenAccMode::O_RDONLY {
-            return reply.error(Errno::EROFS);
-        }
-        let (f, kind) = match s.item(ino) {
-            Ok(Some(x)) => x,
-            Ok(None) => return reply.error(Errno::EISDIR),
+        let (key, node) = match s.node_of(ino) {
+            Ok(x) => x,
             Err(e) => return reply.error(e),
         };
-        match kind {
-            Kind::Dir => return reply.error(Errno::EISDIR),
-            Kind::Link | Kind::Export => return reply.opened(FileHandle(0), FopenFlags::empty()),
-            _ => {}
-        }
-        // Nothing is downloaded on open: what is needed depends on what the
-        // caller reads (a file manager peeking at the type reads a little).
-        if !s.cached(&f) {
-            let caller = classify_caller(req.pid());
-            if !may_download(caller, &f) {
-                debug!(pair = %s.name, "not downloading '{}' for {caller:?} (pid {})", f.name, req.pid());
-                return reply.error(Errno::EACCES);
+        let write = flags.acc_mode() != OpenAccMode::O_RDONLY;
+        let trunc = flags.0 & libc::O_TRUNC != 0;
+        match node {
+            Node::Root => return reply.error(Errno::EISDIR),
+            Node::New(_) => {
+                if write {
+                    if trunc {
+                        let _ = std::fs::File::create(s.cache_file(&key));
+                        s.mark_dirty(&key);
+                    }
+                    *s.edits.lock().unwrap().writers.entry(key).or_default() += 1;
+                    return reply.opened(WRITER, FopenFlags::empty());
+                }
+                return reply.opened(FileHandle(0), FopenFlags::empty());
             }
+            Node::Remote(f, kind) => match kind {
+                Kind::Dir => return reply.error(Errno::EISDIR),
+                Kind::Link | Kind::Export | Kind::Symlink if write => return reply.error(Errno::EACCES),
+                Kind::Link | Kind::Export => return reply.opened(FileHandle(0), FopenFlags::empty()),
+                _ if write => {
+                    if trunc && !s.cached(&f) {
+                        // Replaced entirely: no need to download it first.
+                        let _ = std::fs::create_dir_all(&s.cache);
+                        let _ = std::fs::write(s.fp_file(&key), tree::remote_fp(&f, Kind::File));
+                        let _ = std::fs::File::create(s.cache_file(&key));
+                    } else if let Err(e) = s.ensure_local(&f, &process_name(req.pid())) {
+                        return reply.error(e);
+                    }
+                    if trunc {
+                        let _ = std::fs::OpenOptions::new().write(true).open(s.cache_file(&key)).and_then(|f| f.set_len(0));
+                        s.mark_dirty(&key);
+                    }
+                    *s.edits.lock().unwrap().writers.entry(key).or_default() += 1;
+                    return reply.opened(WRITER, FopenFlags::empty());
+                }
+                _ => {
+                    // Nothing is downloaded on open: what is needed depends on
+                    // what the caller reads (a file manager peeking reads a little).
+                    if !s.cached(&f) {
+                        let caller = classify_caller(req.pid());
+                        if !may_download(caller, &f) {
+                            debug!(pair = %s.name, "not downloading '{}' for {caller:?} (pid {})", f.name, req.pid());
+                            return reply.error(Errno::EACCES);
+                        }
+                    }
+                }
+            },
         }
         reply.opened(FileHandle(0), FopenFlags::empty());
     }
@@ -476,39 +631,44 @@ impl Filesystem for OnDemandFs {
         reply: ReplyData,
     ) {
         let s = &self.0;
-        let (f, kind) = match s.item(ino) {
-            Ok(Some(x)) => x,
-            Ok(None) => return reply.error(Errno::EISDIR),
+        let (key, node) = match s.node_of(ino) {
+            Ok(x) => x,
             Err(e) => return reply.error(e),
         };
-        if matches!(kind, Kind::Link | Kind::Export) {
-            let text = s.link_contents(&f).into_bytes();
-            let start = (offset as usize).min(text.len());
-            let end = (start + size as usize).min(text.len());
-            return reply.data(&text[start..end]);
-        }
-        if !s.cached(&f) {
-            let caller = classify_caller(req.pid());
-            let end = offset.saturating_add(size as u64);
-            if caller == Caller::FileManager && end <= HEAD {
-                return match s.head(&f) {
-                    Ok(bytes) => {
-                        let start = (offset as usize).min(bytes.len());
-                        let stop = (end as usize).min(bytes.len());
-                        reply.data(&bytes[start..stop])
+        match node {
+            Node::Root => return reply.error(Errno::EISDIR),
+            Node::New(_) => {}
+            Node::Remote(f, kind) => {
+                if matches!(kind, Kind::Link | Kind::Export) {
+                    let text = s.link_contents(&f).into_bytes();
+                    let start = (offset as usize).min(text.len());
+                    let end = (start + size as usize).min(text.len());
+                    return reply.data(&text[start..end]);
+                }
+                if !s.cached(&f) {
+                    let caller = classify_caller(req.pid());
+                    let end = offset.saturating_add(size as u64);
+                    if caller == Caller::FileManager && end <= HEAD {
+                        return match s.head(&f) {
+                            Ok(bytes) => {
+                                let start = (offset as usize).min(bytes.len());
+                                let stop = (end as usize).min(bytes.len());
+                                reply.data(&bytes[start..stop])
+                            }
+                            Err(e) => {
+                                warn!(pair = %s.name, "could not read the start of '{}': {e:#}", f.name);
+                                reply.error(Errno::EIO)
+                            }
+                        };
                     }
-                    Err(e) => {
-                        warn!(pair = %s.name, "could not read the start of '{}': {e:#}", f.name);
-                        reply.error(Errno::EIO)
+                    if let Err(e) = s.fetch(&f, &process_name(req.pid())) {
+                        warn!(pair = %s.name, "could not download '{}': {e:#}", f.name);
+                        return reply.error(Errno::EIO);
                     }
-                };
-            }
-            if let Err(e) = s.fetch(&f, &process_name(req.pid())) {
-                warn!(pair = %s.name, "could not download '{}': {e:#}", f.name);
-                return reply.error(Errno::EIO);
+                }
             }
         }
-        let file = match std::fs::File::open(s.cache_file(&f.id)) {
+        let file = match std::fs::File::open(s.cache_file(&key)) {
             Ok(file) => file,
             Err(_) => return reply.error(Errno::EIO),
         };
@@ -522,6 +682,321 @@ impl Filesystem for OnDemandFs {
             }
         }
         reply.data(&buf[..got]);
+    }
+
+    // ---- writing
+
+    #[allow(clippy::too_many_arguments)]
+    fn write(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
+        data: &[u8],
+        _write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock: Option<LockOwner>,
+        reply: ReplyWrite,
+    ) {
+        use std::os::unix::fs::FileExt as _;
+        let s = &self.0;
+        let Some(key) = s.id_of(ino) else { return reply.error(Errno::ENOENT) };
+        let r = std::fs::OpenOptions::new().write(true).open(s.cache_file(&key)).and_then(|f| f.write_all_at(data, offset));
+        match r {
+            Ok(()) => {
+                s.mark_dirty(&key);
+                reply.written(data.len() as u32)
+            }
+            Err(e) => {
+                warn!(pair = %s.name, "writing to the local copy failed: {e}");
+                reply.error(Errno::EIO)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn setattr(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        _mode: Option<u32>,
+        _uid: Option<u32>,
+        _gid: Option<u32>,
+        size: Option<u64>,
+        _atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        _ctime: Option<SystemTime>,
+        _fh: Option<FileHandle>,
+        _crtime: Option<SystemTime>,
+        _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>,
+        _flags: Option<BsdFileFlags>,
+        _kill: bool,
+        reply: ReplyAttr,
+    ) {
+        let s = &self.0;
+        let (key, node) = match s.node_of(ino) {
+            Ok(x) => x,
+            Err(e) => return reply.error(e),
+        };
+        if let Some(sz) = size {
+            match &node {
+                Node::Remote(f, Kind::File) => {
+                    if sz == 0 && !s.cached(f) {
+                        let _ = std::fs::create_dir_all(&s.cache);
+                        let _ = std::fs::write(s.fp_file(&key), tree::remote_fp(f, Kind::File));
+                        let _ = std::fs::File::create(s.cache_file(&key));
+                    } else if let Err(e) = s.ensure_local(f, &process_name(req.pid())) {
+                        return reply.error(e);
+                    }
+                }
+                Node::New(_) => {}
+                Node::Root | Node::Remote(_, Kind::Dir) => return reply.error(Errno::EISDIR),
+                Node::Remote(..) => return reply.error(Errno::EACCES),
+            }
+            if std::fs::OpenOptions::new().write(true).open(s.cache_file(&key)).and_then(|f| f.set_len(sz)).is_err() {
+                return reply.error(Errno::EIO);
+            }
+            s.mark_dirty(&key);
+            if s.edits.lock().unwrap().writers.get(&key).copied().unwrap_or(0) == 0 {
+                s.queue_upload(&key);
+            }
+        }
+        if let Some(t) = mtime {
+            let ns = match t {
+                TimeOrNow::Now => edit::now_ns(),
+                TimeOrNow::SpecificTime(t) => t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0),
+            };
+            let mut e = s.edits.lock().unwrap();
+            if let Some(n) = e.new.get_mut(&key) {
+                n.mtime_ns = ns;
+            } else if let Some(d) = e.dirty.get_mut(&key) {
+                d.mtime_ns = ns;
+            }
+        }
+        match s.attr_of(ino.0, &key) {
+            Some(a) => reply.attr(&TTL, &a),
+            None => reply.error(Errno::ENOENT),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create(
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        _flags: i32,
+        _kill: bool,
+        _owner: Owner,
+        reply: ReplyCreate,
+    ) {
+        let s = &self.0;
+        let Some(pid) = s.id_of(parent) else { return reply.error(Errno::ENOENT) };
+        let Some(name) = name.to_str() else { return reply.error(Errno::EINVAL) };
+        if !s.is_folder(&pid) {
+            return reply.error(Errno::ENOTDIR);
+        }
+        if s.child(&pid, name).is_some() {
+            return reply.error(Errno::EEXIST);
+        }
+        let local_only = s.excluded(&pid, name);
+        let n = edit::NewFile { parent: pid, name: name.to_string(), mtime_ns: edit::now_ns(), local_only };
+        let key = {
+            let mut e = s.edits.lock().unwrap();
+            let key = e.new_key();
+            e.new.insert(key.clone(), n.clone());
+            e.writers.insert(key.clone(), 1);
+            e.bump(&key);
+            key
+        };
+        let _ = std::fs::create_dir_all(&s.cache);
+        if std::fs::File::create(s.cache_file(&key)).is_err() {
+            s.forget_local(&key);
+            return reply.error(Errno::EIO);
+        }
+        s.save_new(&key, &n);
+        let ino = s.inodes.lock().unwrap().ino(&key);
+        match s.attr_of(ino, &key) {
+            Some(a) => reply.created(&TTL, &a, Generation(0), WRITER, FopenFlags::empty()),
+            None => reply.error(Errno::EIO),
+        }
+    }
+
+    fn release(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        _lock: Option<LockOwner>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        let s = &self.0;
+        if fh == WRITER {
+            if let Some(key) = s.id_of(ino) {
+                let (closed, pending, new, dirty) = {
+                    let mut e = s.edits.lock().unwrap();
+                    let w = e.writers.entry(key.clone()).or_default();
+                    *w = w.saturating_sub(1);
+                    let closed = *w == 0;
+                    if closed {
+                        e.writers.remove(&key);
+                    }
+                    (closed, e.is_pending(&key), e.new.get(&key).cloned(), e.dirty.get(&key).cloned())
+                };
+                if closed && pending {
+                    // Save the bookkeeping (writes only update it in memory).
+                    if let Some(n) = new {
+                        s.save_new(&key, &n);
+                    }
+                    if let Some(d) = dirty {
+                        s.save_dirty(&key, &d);
+                    }
+                    s.queue_upload(&key);
+                    if let Some(Node::Remote(f, _)) = s.node(&key) {
+                        s.announce(&f);
+                    }
+                }
+            }
+        }
+        reply.ok();
+    }
+
+    fn fsync(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _datasync: bool, reply: ReplyEmpty) {
+        reply.ok();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mkdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, _mode: u32, _umask: u32, _owner: Owner, reply: ReplyEntry) {
+        let s = &self.0;
+        let Some(pid) = s.id_of(parent) else { return reply.error(Errno::ENOENT) };
+        let Some(name) = name.to_str() else { return reply.error(Errno::EINVAL) };
+        if !s.is_folder(&pid) {
+            return reply.error(Errno::ENOTDIR);
+        }
+        if s.child(&pid, name).is_some() {
+            return reply.error(Errno::EEXIST);
+        }
+        match s.rt.block_on(s.drive.create_folder(&crate::util::local_to_remote_name(name), &pid)) {
+            Ok(f) => {
+                info!(pair = %s.name, "Created folder in cloud: {name}");
+                let id = f.id.clone();
+                s.remember(f);
+                s.entry(&id, reply);
+            }
+            Err(e) => {
+                warn!(pair = %s.name, "could not create folder '{name}': {e:#}");
+                reply.error(Errno::EIO)
+            }
+        }
+    }
+
+    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let s = &self.0;
+        let Some(pid) = s.id_of(parent) else { return reply.error(Errno::ENOENT) };
+        let Some(key) = name.to_str().and_then(|n| s.child(&pid, n)) else { return reply.error(Errno::ENOENT) };
+        match s.node(&key) {
+            Some(Node::New(_)) => {
+                s.forget_local(&key);
+                let _ = std::fs::remove_file(s.cache_file(&key));
+                reply.ok()
+            }
+            Some(Node::Remote(_, Kind::Dir)) | Some(Node::Root) => reply.error(Errno::EISDIR),
+            Some(Node::Remote(f, _)) => {
+                if s.no_delete {
+                    return reply.error(Errno::EPERM);
+                }
+                match s.rt.block_on(edit::delete_remote(s, &f)) {
+                    Ok(()) => {
+                        s.forget_local(&key);
+                        s.forget_remote(&key);
+                        reply.ok()
+                    }
+                    Err(e) => {
+                        warn!(pair = %s.name, "{e:#}");
+                        reply.error(Errno::EIO)
+                    }
+                }
+            }
+            None => reply.error(Errno::ENOENT),
+        }
+    }
+
+    fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let s = &self.0;
+        let Some(pid) = s.id_of(parent) else { return reply.error(Errno::ENOENT) };
+        let Some(key) = name.to_str().and_then(|n| s.child(&pid, n)) else { return reply.error(Errno::ENOENT) };
+        let Some(Node::Remote(f, Kind::Dir)) = s.node(&key) else { return reply.error(Errno::ENOTDIR) };
+        if !s.folder_empty(&key) {
+            return reply.error(Errno::ENOTEMPTY);
+        }
+        if s.no_delete {
+            return reply.error(Errno::EPERM);
+        }
+        match s.rt.block_on(edit::delete_remote(s, &f)) {
+            Ok(()) => {
+                s.forget_remote(&key);
+                reply.ok()
+            }
+            Err(e) => {
+                warn!(pair = %s.name, "{e:#}");
+                reply.error(Errno::EIO)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rename(
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        newparent: INodeNo,
+        newname: &OsStr,
+        flags: RenameFlags,
+        _owner: Option<Owner>,
+        reply: ReplyEmpty,
+    ) {
+        let s = &self.0;
+        if flags.contains(RenameFlags::RENAME_EXCHANGE) || flags.contains(RenameFlags::RENAME_WHITEOUT) {
+            return reply.error(Errno::EINVAL);
+        }
+        let (Some(from_dir), Some(to_dir)) = (s.id_of(parent), s.id_of(newparent)) else { return reply.error(Errno::ENOENT) };
+        let (Some(name), Some(newname)) = (name.to_str(), newname.to_str()) else { return reply.error(Errno::EINVAL) };
+        if !s.is_folder(&to_dir) {
+            return reply.error(Errno::ENOTDIR);
+        }
+        let Some(src) = s.child(&from_dir, name) else { return reply.error(Errno::ENOENT) };
+        let dst = s.child(&to_dir, newname);
+        if dst.as_deref() == Some(src.as_str()) {
+            return reply.ok();
+        }
+        if dst.is_some() && flags.contains(RenameFlags::RENAME_NOREPLACE) {
+            return reply.error(Errno::EEXIST);
+        }
+        let Some(src_node) = s.node(&src) else { return reply.error(Errno::ENOENT) };
+        match s.do_rename(&src, src_node, dst, &from_dir, &to_dir, name, newname) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn symlink(&self, _req: &Request, _parent: INodeNo, _name: &OsStr, _target: &Path, _owner: Owner, reply: ReplyEntry) {
+        reply.error(Errno::EPERM);
+    }
+
+    fn link(&self, _req: &Request, _ino: INodeNo, _newparent: INodeNo, _newname: &OsStr, reply: ReplyEntry) {
+        reply.error(Errno::EPERM);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mknod(&self, _req: &Request, _parent: INodeNo, _name: &OsStr, _mode: u32, _umask: u32, _rdev: u32, _owner: Owner, reply: ReplyEntry) {
+        reply.error(Errno::EPERM);
     }
 
     /// Not offered: the kernel then uses getattr for statx(2), permanently.
@@ -553,7 +1028,7 @@ impl Filesystem for OnDemandFs {
         reply.error(Errno::ENOTTY);
     }
 
-    /// Nothing to flush on a read-only file system.
+    /// Uploads happen when the file is closed (release), not on flush.
     fn flush(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _lock: LockOwner, reply: ReplyEmpty) {
         reply.ok();
     }
@@ -563,17 +1038,23 @@ impl Filesystem for OnDemandFs {
             return reply.error(Errno::NO_XATTR);
         }
         let s = &self.0;
-        let value: &[u8] = match s.item(ino) {
-            Ok(Some((f, Kind::File | Kind::Symlink))) => {
+        let (key, node) = match s.node_of(ino) {
+            Ok(x) => x,
+            Err(e) => return reply.error(e),
+        };
+        let pending = s.edits.lock().unwrap().is_pending(&key);
+        let value: &[u8] = match node {
+            _ if pending => b"syncing",
+            Node::New(_) => b"local",
+            Node::Remote(f, Kind::File | Kind::Symlink) => {
                 if s.cached(&f) {
                     b"local"
                 } else {
                     b"cloud"
                 }
             }
-            Ok(Some((_, Kind::Link | Kind::Export))) => b"local",
-            Ok(_) => return reply.error(Errno::NO_XATTR), // folders
-            Err(e) => return reply.error(e),
+            Node::Remote(_, Kind::Link | Kind::Export) => b"local",
+            _ => return reply.error(Errno::NO_XATTR), // folders
         };
         if size == 0 {
             reply.size(value.len() as u32)
@@ -585,9 +1066,9 @@ impl Filesystem for OnDemandFs {
     }
 
     fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
-        let list: &[u8] = match self.0.item(ino) {
-            Ok(Some((_, Kind::Dir))) | Ok(None) => b"",
-            Ok(Some(_)) => b"user.driftfoldersync.state\0",
+        let list: &[u8] = match self.0.node_of(ino) {
+            Ok((_, Node::Root | Node::Remote(_, Kind::Dir))) => b"",
+            Ok(_) => b"user.driftfoldersync.state\0",
             Err(e) => return reply.error(e),
         };
         if size == 0 {
@@ -797,7 +1278,7 @@ pub async fn run(env: Env, mut cmd_rx: mpsc::UnboundedReceiver<Command>) {
         s.sync_interval = "on demand".into();
     });
     let mut attempt = 0u32;
-    let (shared, session, drive_id, mut token) = loop {
+    let (shared, session, drive_id, mut token, upload_rx) = loop {
         match start(&env).await {
             Ok(x) => break x,
             Err(e) => {
@@ -815,8 +1296,10 @@ pub async fn run(env: Env, mut cmd_rx: mpsc::UnboundedReceiver<Command>) {
             }
         }
     };
+    tokio::spawn(edit::uploader(shared.clone(), upload_rx));
     let mut paused = env.cfg.paused;
     let report = |paused: bool| {
+        let pending = shared.edits.lock().unwrap().pending_count();
         let (remote_files, remote_bytes) = shared.tree.read().unwrap().totals();
         // Downloaded content: the cache's data files (not .fp/.part).
         let (local_files, local_bytes) = std::fs::read_dir(&shared.cache)
@@ -829,7 +1312,12 @@ pub async fn run(env: Env, mut cmd_rx: mpsc::UnboundedReceiver<Command>) {
             .unwrap_or((0, 0));
         env.status.update(&name, |s| {
             s.state = if paused { State::Paused } else { State::Idle };
-            s.message = "Files on demand: files are downloaded when you open them".into();
+            s.message = if pending > 0 {
+                format!("Files on demand: {pending} change(s) waiting to upload")
+            } else {
+                "Files on demand: files are downloaded when you open them".into()
+            };
+            s.pending = pending;
             s.remote_files = remote_files;
             s.remote_bytes = remote_bytes;
             s.local_files = local_files;
@@ -847,7 +1335,12 @@ pub async fn run(env: Env, mut cmd_rx: mpsc::UnboundedReceiver<Command>) {
             _ = tokio::time::sleep(wait), if !paused => {}
             c = cmd_rx.recv() => match c {
                 None | Some(Command::Shutdown) => break,
-                Some(Command::Pause(p)) => { paused = p; report(paused); continue; }
+                Some(Command::Pause(p)) => {
+                    paused = p;
+                    shared.paused.store(p, std::sync::atomic::Ordering::Relaxed);
+                    report(paused);
+                    continue;
+                }
                 Some(_) => {}
             }
         }
@@ -892,7 +1385,7 @@ pub async fn run(env: Env, mut cmd_rx: mpsc::UnboundedReceiver<Command>) {
     drop(session);
 }
 
-type Started = (Arc<Shared>, fuser::BackgroundSession, Option<String>, String);
+type Started = (Arc<Shared>, fuser::BackgroundSession, Option<String>, String, mpsc::UnboundedReceiver<String>);
 
 async fn start(env: &Arc<Env>) -> Result<Started> {
     let cfg = &env.cfg;
@@ -929,6 +1422,7 @@ async fn start(env: &Arc<Env>) -> Result<Started> {
         None => full_listing(env, &root, drive_id.as_deref()).await?,
     };
 
+    let (upload_tx, upload_rx) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared {
         name: name.clone(),
         local: cfg.local.clone(),
@@ -941,14 +1435,24 @@ async fn start(env: &Arc<Env>) -> Result<Started> {
         acknowledge_abuse: cfg.acknowledge_abuse,
         downloads: Mutex::new(HashMap::new()),
         heads: Mutex::new(HashMap::new()),
+        edits: Mutex::new(edit::Edits::default()),
+        filter: localfs::Filter::new(cfg)?,
+        host: hostname::get().map(|h| h.to_string_lossy().into_owned()).unwrap_or_else(|_| "this computer".into()),
+        settle: cfg.settle().max(Duration::from_secs(2)),
+        uploads: upload_tx,
+        paused: std::sync::atomic::AtomicBool::new(cfg.paused),
+        db: env.db.clone(),
+        notifier: env.notifier.clone(),
+        no_delete: cfg.delete == crate::config::DeleteMode::Never,
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
     });
+    // Changes not uploaded before the last stop (or a crash).
+    let recovered = shared.recover_edits();
     let mut fcfg = fuser::Config::default();
     fcfg.mount_options = vec![
         MountOption::FSName("driftfoldersync".into()),
         MountOption::Subtype("driftfoldersync".into()),
-        MountOption::RO,
         MountOption::NoAtime,
         MountOption::DefaultPermissions,
     ];
@@ -964,7 +1468,13 @@ async fn start(env: &Arc<Env>) -> Result<Started> {
     .await??;
     register(cfg.local.clone(), shared.clone());
     info!(pair = %name, "files on demand mounted at {}", cfg.local.display());
-    Ok((shared, session, drive_id, token))
+    if !recovered.is_empty() {
+        info!(pair = %name, "{} change(s) from before still to upload", recovered.len());
+    }
+    for k in recovered {
+        shared.queue_upload(&k);
+    }
+    Ok((shared, session, drive_id, token, upload_rx))
 }
 
 #[cfg(test)]

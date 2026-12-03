@@ -1,6 +1,8 @@
 # Files on demand: design
 
-Status: phase 1 implemented (read-only mount, on-demand download, cache,
+Status: phases 1 and 2 implemented (editing: creating, changing, renaming,
+moving and deleting files and folders, with conflict handling and crash-safe
+bookkeeping); phase 1 (read-only mount, on-demand download, cache,
 indexer/thumbnailer policy), and the file-manager integration (phases 5–6:
 Dolphin overlay plugin and service menu, Nautilus and Nemo extensions,
 installed into the home folder; the Dolphin plugin path is added to

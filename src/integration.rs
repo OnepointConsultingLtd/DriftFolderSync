@@ -20,6 +20,7 @@ const EXTENSION: &str = include_str!("../packaging/integration/fm-extension.py")
 const SERVICE_MENU: &str = include_str!("../packaging/integration/dolphin-servicemenu.desktop");
 const EMBLEM_CLOUD: &str = include_str!("../packaging/integration/emblems/driftfoldersync-cloud.svg");
 const EMBLEM_LOCAL: &str = include_str!("../packaging/integration/emblems/driftfoldersync-local.svg");
+const EMBLEM_SYNCING: &str = include_str!("../packaging/integration/emblems/driftfoldersync-syncing.svg");
 const PLUGIN_NAME: &str = "driftfoldersync-overlay.so";
 
 fn home() -> PathBuf {
@@ -207,6 +208,7 @@ pub fn install() -> Result<Vec<String>> {
     let cmd = command();
     write(&emblem("driftfoldersync-cloud"), EMBLEM_CLOUD, 0o644)?;
     write(&emblem("driftfoldersync-local"), EMBLEM_LOCAL, 0o644)?;
+    write(&emblem("driftfoldersync-syncing"), EMBLEM_SYNCING, 0o644)?;
 
     // Dolphin: service menus must be executable to be trusted.
     write(&service_menu(), &SERVICE_MENU.replace("__COMMAND__", &shell_quote(&cmd)), 0o755)?;
@@ -272,6 +274,7 @@ pub fn remove() -> Result<()> {
         nemo_ext(),
         emblem("driftfoldersync-cloud"),
         emblem("driftfoldersync-local"),
+        emblem("driftfoldersync-syncing"),
         marker(),
     ] {
         let _ = std::fs::remove_file(p);

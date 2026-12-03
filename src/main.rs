@@ -213,7 +213,7 @@ enum FolderCmd {
         #[arg(long, default_value = "realtime")]
         interval: String,
         /// Files on demand: show the whole cloud folder, download files only
-        /// when opened (read-only for now; the local folder must be empty).
+        /// when opened (the local folder must be empty).
         #[arg(long)]
         on_demand: bool,
     },

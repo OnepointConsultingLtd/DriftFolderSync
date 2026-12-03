@@ -18,6 +18,7 @@ use crate::status::{State, StatusHub};
 use crate::testsupport::{fake, ROOT};
 
 struct H {
+    pair: SyncPair,
     dir: tempfile::TempDir,
     name: String,
     folder: String,
@@ -40,7 +41,18 @@ async fn setup_with(tweak: impl FnOnce(&mut SyncPair), pre: impl FnOnce(&Path, &
     let dir = tempfile::tempdir().unwrap();
     let folder = f.state.lock().unwrap().add(ROOT, &name, FOLDER_MIME, b"", None);
     pre(dir.path(), &folder);
+    crate::secrets::store(&name, "refresh").await.unwrap();
+    let mut pair = crate::accounts::new_pair(&name, &name, dir.path(), &format!("/{name}")).unwrap();
+    pair.settle_time = "0s".into();
+    pair.remote_poll_interval = "1h".into();
+    pair.full_rescan_interval = "1h".into();
+    pair.symlinks = crate::config::SymlinkMode::Rclonelink;
+    tweak(&mut pair);
+    start_pair(dir, name, folder, pair).await
+}
 
+/// Start (or restart) the sync engine for `pair`, using its saved state.
+async fn start_pair(dir: tempfile::TempDir, name: String, folder: String, pair: SyncPair) -> H {
     let acct = Account {
         name: name.clone(),
         email: String::new(),
@@ -49,14 +61,6 @@ async fn setup_with(tweak: impl FnOnce(&mut SyncPair), pre: impl FnOnce(&Path, &
         requests_per_second: 0.0,
         request_burst: 1,
     };
-    crate::secrets::store(&name, "refresh").await.unwrap();
-    let mut pair = crate::accounts::new_pair(&name, &name, dir.path(), &format!("/{name}")).unwrap();
-    pair.settle_time = "0s".into();
-    pair.remote_poll_interval = "1h".into();
-    pair.full_rescan_interval = "1h".into();
-    pair.symlinks = crate::config::SymlinkMode::Rclonelink;
-    tweak(&mut pair);
-
     let http = reqwest::Client::new();
     let tokens = Arc::new(TokenProvider::new(acct.clone(), http.clone()));
     let drive = Arc::new(DriveClient::new(http, tokens, TokenBucket::new(0.0, 1.0), Bandwidth::new(0, 0)));
@@ -72,13 +76,14 @@ async fn setup_with(tweak: impl FnOnce(&mut SyncPair), pre: impl FnOnce(&Path, &
         notifier: Notifier::new(false),
         max_transfers: 3,
     };
+    let saved_pair = env.cfg.clone();
     let (tx, rx) = mpsc::unbounded_channel();
     let task = if env.cfg.files_on_demand {
         tokio::spawn(crate::ondemand::run(env, rx))
     } else {
         tokio::spawn(engine::run(env, rx))
     };
-    let h = H { dir, name, folder, tx, status, task };
+    let h = H { dir, name, folder, tx, status, task, pair: saved_pair };
     wait_idle(&h, 0).await;
     h
 }
@@ -581,15 +586,6 @@ async fn files_on_demand_read_only() {
     assert_eq!(state(root.join("sub/big.bin")), "cloud");
     assert!(crate::ondemand::free_up(&[PathBuf::from("/elsewhere")]).is_err());
 
-    // Writing is refused (read-only for now).
-    run(root.clone(), |r| {
-        let e = std::fs::write(r.join("new.txt"), "x").unwrap_err();
-        assert_eq!(e.raw_os_error(), Some(libc::EROFS), "{e}");
-        Ok(())
-    })
-    .await
-    .unwrap();
-
     // Cloud changes appear after the next poll.
     let a = remote_path(&h, "a.txt").unwrap();
     {
@@ -612,4 +608,147 @@ async fn files_on_demand_read_only() {
     let _ = tokio::time::timeout(Duration::from_secs(10), h.task).await;
     let _ = std::fs::remove_dir_all(crate::ondemand::cache_dir(&h.name));
     assert!(std::fs::read_dir(&root).unwrap().next().is_none(), "unmounted: the folder is empty again");
+}
+
+/// Wait until `cond` holds (uploads happen a couple of seconds after closing).
+async fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !cond() {
+        if tokio::time::Instant::now() > deadline {
+            panic!("timed out waiting for: {what}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_on_demand_editing() {
+    if !fuse_available() {
+        eprintln!("skipping: FUSE is not available here");
+        return;
+    }
+    let h = setup_with(
+        |p| p.files_on_demand = true,
+        |_, folder| {
+            let mut s = fake().state.lock().unwrap();
+            s.add(folder, "a.txt", "text/plain", b"hello", None);
+            s.add(folder, "b.txt", "text/plain", b"bee", None);
+        },
+    )
+    .await;
+    let root = h.dir.path().to_path_buf();
+    let blocking = |f: Box<dyn FnOnce() + Send>| tokio::task::spawn_blocking(f);
+    let a_id = remote_path(&h, "a.txt").unwrap().id;
+
+    // A new file is uploaded once closed.
+    let r = root.clone();
+    blocking(Box::new(move || std::fs::write(r.join("new.txt"), "fresh").unwrap())).await.unwrap();
+    assert_eq!(crate::file_state(&root.join("new.txt")).as_deref(), Some("syncing"));
+    eventually("new.txt uploaded", || remote_path(&h, "new.txt").is_some()).await;
+    let new_id = remote_path(&h, "new.txt").unwrap().id;
+    assert_eq!(remote_content(&new_id), b"fresh");
+    eventually("new.txt local", || crate::file_state(&root.join("new.txt")).as_deref() == Some("local")).await;
+
+    // Editing an existing file updates it in place.
+    let r = root.clone();
+    blocking(Box::new(move || std::fs::write(r.join("b.txt"), "bee two").unwrap())).await.unwrap();
+    eventually("b.txt updated", || remote_content(&remote_path(&h, "b.txt").unwrap().id) == b"bee two").await;
+
+    // Saving like an editor: write a temporary file, rename it over the
+    // original. The original Drive file is updated (same ID), and the
+    // temporary file (excluded: *.tmp) is never uploaded.
+    let r = root.clone();
+    blocking(Box::new(move || {
+        std::fs::write(r.join("a.txt.tmp"), "hello, edited").unwrap();
+        std::fs::rename(r.join("a.txt.tmp"), r.join("a.txt")).unwrap();
+    }))
+    .await
+    .unwrap();
+    eventually("a.txt saved", || remote_content(&a_id) == b"hello, edited").await;
+    assert_eq!(remote_path(&h, "a.txt").unwrap().id, a_id, "same Drive file");
+    assert!(remote_path(&h, "a.txt.tmp").is_none());
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "hello, edited");
+
+    // Excluded names stay on this computer.
+    std::fs::write(root.join("notes.swp"), "x").unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(remote_path(&h, "notes.swp").is_none());
+    assert!(root.join("notes.swp").exists());
+    std::fs::remove_file(root.join("notes.swp")).unwrap();
+
+    // Folders, moves and deletions go to Drive straight away.
+    std::fs::create_dir(root.join("made")).unwrap();
+    assert!(remote_path(&h, "made").is_some());
+    std::fs::rename(root.join("new.txt"), root.join("made/moved.txt")).unwrap();
+    assert_eq!(remote_path(&h, "made/moved.txt").map(|f| f.id), Some(new_id.clone()), "moved, not re-uploaded");
+    assert!(std::fs::remove_dir(root.join("made")).is_err(), "not empty");
+    std::fs::remove_file(root.join("made/moved.txt")).unwrap();
+    assert!(remote_path(&h, "made/moved.txt").is_none(), "in the Drive bin");
+    std::fs::remove_dir(root.join("made")).unwrap();
+    assert!(remote_path(&h, "made").is_none());
+
+    // Edited here and in the cloud at once: both versions are kept.
+    let b = remote_path(&h, "b.txt").unwrap();
+    fake().state.lock().unwrap().set_content(&b.id, b"cloud version");
+    let r = root.clone();
+    blocking(Box::new(move || std::fs::write(r.join("b.txt"), "local version").unwrap())).await.unwrap();
+    eventually("conflicted copy uploaded", || {
+        let st = fake().state.lock().unwrap();
+        st.files.values().any(|(f, _)| !f.trashed && f.name.starts_with("b (conflicted copy") && f.parents.contains(&h.folder))
+    })
+    .await;
+    assert_eq!(remote_content(&b.id), b"cloud version", "the cloud's version stays");
+    sync(&h).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "cloud version");
+
+    h.tx.send(Command::Shutdown).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(10), h.task).await;
+    let _ = std::fs::remove_dir_all(crate::ondemand::cache_dir(&h.name));
+}
+
+/// Stop the engine and start it again with the same folder and saved state.
+async fn restart(h: H) -> H {
+    h.tx.send(Command::Shutdown).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(10), h.task).await;
+    start_pair(h.dir, h.name, h.folder, h.pair).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_on_demand_changes_survive_a_restart() {
+    if !fuse_available() {
+        eprintln!("skipping: FUSE is not available here");
+        return;
+    }
+    let h = setup_with(
+        |p| {
+            p.files_on_demand = true;
+            p.settle_time = "30s".into(); // long enough to stop before it uploads
+        },
+        |_, folder| {
+            fake().state.lock().unwrap().add(folder, "keep.txt", "text/plain", b"v1", None);
+        },
+    )
+    .await;
+    let root = h.dir.path().to_path_buf();
+    let r = root.clone();
+    tokio::task::spawn_blocking(move || {
+        std::fs::write(r.join("made-here.txt"), "not uploaded yet").unwrap();
+        std::fs::write(r.join("keep.txt"), "v2 not uploaded yet").unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(remote_path(&h, "made-here.txt").is_none());
+
+    // Restart with a short settle time: the changes are found and uploaded.
+    let mut h = h;
+    h.pair.settle_time = "0s".into();
+    let h = restart(h).await;
+    eventually("new file uploaded after restart", || remote_path(&h, "made-here.txt").is_some()).await;
+    assert_eq!(remote_content(&remote_path(&h, "made-here.txt").unwrap().id), b"not uploaded yet");
+    eventually("edit uploaded after restart", || remote_content(&remote_path(&h, "keep.txt").unwrap().id) == b"v2 not uploaded yet")
+        .await;
+    h.tx.send(Command::Shutdown).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(10), h.task).await;
+    let _ = std::fs::remove_dir_all(crate::ondemand::cache_dir(&h.name));
 }
