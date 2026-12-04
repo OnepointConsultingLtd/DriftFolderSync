@@ -137,6 +137,17 @@ pub fn role_label(role: &str) -> &'static str {
     }
 }
 
+/// Remember the people a sharing view shows, for later suggestions.
+pub fn remember_view(account: &str, v: &View) {
+    crate::people::remember(
+        account,
+        v.people
+            .iter()
+            .map(|p| (p.email_address.clone(), p.display_name.clone()))
+            .chain(v.info.owners.iter().map(|o| (o.email_address.clone(), o.display_name.clone()))),
+    );
+}
+
 /// A plain-text summary (for `driftfoldersync share --list`).
 pub fn describe(v: &View) -> String {
     let mut out = vec![v.info.name.clone()];

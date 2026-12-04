@@ -1277,11 +1277,21 @@ async fn apply_changes(shared: &Shared, env: &Env, drive_id: Option<&str>, token
     Ok((new_token, true))
 }
 
+/// The people who shared these items, for suggestions in the sharing window.
+fn remember_owners(env: &Env, files: &[DriveFile]) {
+    crate::people::remember(
+        &env.cfg.account,
+        files.iter().flat_map(|f| f.owners.iter().map(|o| (o.email_address.clone(), o.display_name.clone()))),
+    );
+}
+
 /// Everything in "Shared with me": the shared items (at the virtual top
 /// folder) and the contents of shared folders.
 async fn shared_with_me(env: &Env) -> Result<Vec<DriveFile>> {
     let mut out = vec![];
-    for mut top in env.drive.list_shared_with_me().await? {
+    let tops = env.drive.list_shared_with_me().await?;
+    remember_owners(env, &tops);
+    for mut top in tops {
         if top.is_folder() {
             out.extend(env.drive.list_tree(&top.id, None, |_| {}).await?);
         }
@@ -1295,6 +1305,7 @@ async fn shared_with_me(env: &Env) -> Result<Vec<DriveFile>> {
 /// change feed covers changes inside them.)
 async fn refresh_shared_with_me(shared: &Shared, env: &Env) -> Result<()> {
     let tops = env.drive.list_shared_with_me().await?;
+    remember_owners(env, &tops);
     let now: std::collections::HashSet<String> = tops.iter().map(|f| f.id.clone()).collect();
     let (gone, new): (Vec<String>, Vec<DriveFile>) = {
         let tree = shared.tree.read().unwrap();

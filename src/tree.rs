@@ -354,6 +354,7 @@ mod tests {
             trashed: false,
             drive_id: None,
             web_view_link: None,
+            owners: vec![],
         }
     }
 

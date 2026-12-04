@@ -71,6 +71,9 @@ pub struct DriveFile {
     pub drive_id: Option<String>,
     #[serde(default)]
     pub web_view_link: Option<String>,
+    /// Only asked for in some listings (items shared with you).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owners: Vec<Person>,
 }
 
 impl DriveFile {
@@ -114,7 +117,7 @@ struct ChangeList {
     new_start_page_token: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Person {
     #[serde(default)]
@@ -518,7 +521,7 @@ impl DriveClient {
         let mut page: Option<String> = None;
         loop {
             let p = page.clone();
-            let fields = format!("nextPageToken,files({FIELDS})");
+            let fields = format!("nextPageToken,files({FIELDS},owners(displayName,emailAddress))");
             let r = self
                 .execute(|c| {
                     let mut rq = c.get(format!("{}/files", api())).query(&[

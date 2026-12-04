@@ -1337,6 +1337,11 @@ export component MainWindow inherits Window {
 
 // ---------------------------------------------------------------- Sharing window
 
+export struct Suggestion {
+    name: string,
+    email: string,
+}
+
 export struct ShareRow {
     id: string,
     name: string,
@@ -1368,6 +1373,9 @@ export component ShareWindow inherits Window {
     in-out property <string> new-email;
     in-out property <int> new-role: 0;
     in-out property <bool> notify: true;
+    in property <[Suggestion]> suggestions;
+    callback email-edited(string);
+    callback pick-suggestion(string);
     callback add(string, int, bool);
     callback set-role(string, int);
     callback remove(string);
@@ -1418,16 +1426,47 @@ export component ShareWindow inherits Window {
         if can-share: GroupBox {
             title: "Add people";
             vertical-stretch: 0;
-            HorizontalLayout {
-                spacing: 6px;
-                LineEdit { text <=> new-email; placeholder-text: "name@example.com"; horizontal-stretch: 1; }
-                ComboBox { min-width: 150px; horizontal-stretch: 0; model: ["Viewer", "Commenter", "Editor"]; current-index <=> new-role; }
-                CheckBox { text: "Notify"; checked <=> notify; }
-                Button {
-                    text: "Share";
-                    primary: true;
-                    enabled: new-email != "" && !busy;
-                    clicked => { root.add(new-email, new-role, notify); }
+            VerticalLayout {
+                spacing: 4px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    LineEdit {
+                        text <=> new-email;
+                        placeholder-text: "name@example.com";
+                        horizontal-stretch: 1;
+                        edited(t) => { root.email-edited(t); }
+                    }
+                    ComboBox { min-width: 150px; horizontal-stretch: 0; model: ["Viewer", "Commenter", "Editor"]; current-index <=> new-role; }
+                    CheckBox { text: "Notify"; checked <=> notify; }
+                    Button {
+                        text: "Share";
+                        primary: true;
+                        enabled: new-email != "" && !busy;
+                        clicked => { root.add(new-email, new-role, notify); }
+                    }
+                }
+                // People seen before, matching what has been typed.
+                for sg in suggestions: Rectangle {
+                    height: 30px;
+                    border-radius: 4px;
+                    background: sg-ta.has-hover ? Palette.selection-background : transparent;
+                    sg-ta := TouchArea { clicked => { root.pick-suggestion(sg.email); } }
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        spacing: 10px;
+                        // Plain text, so clicks reach the row.
+                        Text {
+                            text: sg.name == "" ? sg.email : sg.name;
+                            vertical-alignment: center;
+                            color: sg-ta.has-hover ? Palette.selection-foreground : Palette.foreground;
+                        }
+                        Text {
+                            text: sg.name == "" ? "" : sg.email;
+                            vertical-alignment: center;
+                            color: sg-ta.has-hover ? Palette.selection-foreground : Palette.foreground.with-alpha(0.6);
+                            horizontal-stretch: 1;
+                        }
+                    }
                 }
             }
         }

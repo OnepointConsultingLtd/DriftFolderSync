@@ -311,6 +311,12 @@ within one organisation that happens at once; otherwise Google asks them
 to accept. **Open in Google Drive** and **Copy link** are there too.
 `driftfoldersync share <path> --list` prints the same in a terminal.
 
+As you type in **Add people**, the window suggests people this computer has
+already seen for that account: people listed in sharing windows, owners of
+items in Shared with me, and people you have shared with. They are kept in
+`known-people.json` in the data folder and never leave this computer; no
+extra Google permissions are needed. Anyone else can still be typed in full.
+
 ## Sync frequency and batching
 
 Each folder has a `sync_interval`:

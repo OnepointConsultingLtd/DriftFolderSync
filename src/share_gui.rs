@@ -9,7 +9,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use tokio::runtime::Handle;
 
 use crate::drive::DriveClient;
-use crate::gui::{ShareRow, ShareWindow};
+use crate::gui::{ShareRow, ShareWindow, Suggestion};
 use crate::sharing::{self, View, ROLES};
 
 fn ss(s: impl AsRef<str>) -> SharedString {
@@ -18,6 +18,9 @@ fn ss(s: impl AsRef<str>) -> SharedString {
 
 struct Ctx {
     ui: slint::Weak<ShareWindow>,
+    account: String,
+    /// Addresses not to suggest: people who already have access, and you.
+    exclude: std::cell::RefCell<Vec<String>>,
     rt: Handle,
     drive: Arc<DriveClient>,
     id: String,
@@ -68,6 +71,13 @@ impl Ctx {
 
     fn show(&self, v: &View) {
         let Some(ui) = self.ui.upgrade() else { return };
+        sharing::remember_view(&self.account, v);
+        *self.exclude.borrow_mut() = v
+            .people
+            .iter()
+            .map(|p| p.email_address.to_lowercase())
+            .chain(std::iter::once(v.me.to_lowercase()))
+            .collect();
         ui.set_item_name(ss(&v.info.name));
         let me = v.me.to_ascii_lowercase();
         let owner_is_me = v.info.owners.iter().any(|o| o.email_address.eq_ignore_ascii_case(&me));
@@ -145,6 +155,8 @@ pub fn run(rt: Handle, path: &Path) -> Result<()> {
     ui.set_item_name(ss(path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
     let ctx = Rc::new(Ctx {
         ui: ui.as_weak(),
+        account: target.account.clone(),
+        exclude: Default::default(),
         rt: rt.clone(),
         drive: drive.clone(),
         id: target.id.clone(),
@@ -162,11 +174,34 @@ pub fn run(rt: Handle, path: &Path) -> Result<()> {
             let role = ROLES[role.clamp(0, 2) as usize].0;
             if let Some(ui) = c.ui.upgrade() {
                 ui.set_new_email(ss(""));
+                ui.set_suggestions(ModelRc::default());
             }
+            let account = c.account.clone();
             c.act("Shared.", async move {
                 d.add_permission(&id, "user", &email, role, notify).await?;
+                crate::people::remember(&account, [(email.as_str(), "")]);
                 Ok(format!("Shared with {email}."))
             });
+        });
+    }
+    {
+        let c = ctx.clone();
+        ui.on_email_edited(move |typed| {
+            let found = crate::people::suggest(&c.account, &typed, &c.exclude.borrow(), 6);
+            let rows: Vec<Suggestion> =
+                found.into_iter().map(|k| Suggestion { name: ss(&k.name), email: ss(&k.email) }).collect();
+            if let Some(ui) = c.ui.upgrade() {
+                ui.set_suggestions(ModelRc::from(Rc::new(VecModel::from(rows))));
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        ui.on_pick_suggestion(move |email| {
+            if let Some(ui) = w.upgrade() {
+                ui.set_new_email(email);
+                ui.set_suggestions(ModelRc::default());
+            }
         });
     }
     {
@@ -302,7 +337,11 @@ fn snapshot(dir: std::path::PathBuf) -> Result<()> {
     ui.set_domain(ss("bkconnect.net"));
     ui.set_link_mode(2);
     ui.set_link_role(0);
-    ui.set_new_email(ss(""));
+    ui.set_new_email(ss("an"));
+    ui.set_suggestions(ModelRc::from(Rc::new(VecModel::from(vec![
+        Suggestion { name: ss("Ann Smith"), email: ss("ann.smith@example.com") },
+        Suggestion { name: ss(""), email: ss("anne@example.org") },
+    ]))));
     let w = ui.as_weak();
     let step = Rc::new(std::cell::Cell::new(0));
     let timer = Box::leak(Box::new(slint::Timer::default()));

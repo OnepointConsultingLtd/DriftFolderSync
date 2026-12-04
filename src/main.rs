@@ -32,6 +32,7 @@ mod localfs;
 mod notify;
 mod ondemand;
 mod paths;
+mod people;
 mod reconcile;
 mod scopes;
 mod secrets;
@@ -440,7 +441,9 @@ async fn run(cmd: Cmd) -> Result<()> {
         Cmd::Share { path, list: _ } => {
             let t = sharing::resolve(&path)?;
             let drive = sharing::client(&t.account)?;
-            println!("{}", sharing::describe(&sharing::load(&drive, &t.id).await?));
+            let view = sharing::load(&drive, &t.id).await?;
+            sharing::remember_view(&t.account, &view);
+            println!("{}", sharing::describe(&view));
             Ok(())
         }
         Cmd::Files(cmd) => {
