@@ -78,6 +78,8 @@ pub async fn run(
     let status = env.status.clone();
     status.update(&name, |s| {
         s.account = env.cfg.account.clone();
+        s.kind = crate::scopes::part_kind(&env.cfg).into();
+        s.group = crate::scopes::group_of(&env.cfg).unwrap_or_default();
         s.email = env.email.clone();
         s.local = env.cfg.local.display().to_string();
         s.state = State::Starting;

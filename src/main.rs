@@ -332,6 +332,7 @@ async fn run(cmd: Cmd) -> Result<()> {
             install::startup_migration()?;
             install::ensure_command_link();
             install::ensure_icon();
+            install::ensure_file_types();
             integration::refresh_if_installed();
             daemon::run(no_tray).await
         }

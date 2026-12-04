@@ -125,12 +125,20 @@ component Card inherits Rectangle {
     background: Palette.alternate-background;
 }
 
-component Heading inherits Text {
+// Text that can be selected and copied (read-only, so it can't be edited).
+component SelText inherits TextInput {
+    read-only: true;
+    wrap: no-wrap;
+    selection-background-color: Palette.selection-background;
+    selection-foreground-color: Palette.selection-foreground;
+}
+
+component Heading inherits SelText {
     font-size: 20px;
     font-weight: 600;
 }
 
-component Hint inherits Text {
+component Hint inherits SelText {
     color: Palette.foreground.with-alpha(0.65);
     wrap: word-wrap;
     font-size: 12px;
@@ -144,7 +152,7 @@ component Field inherits HorizontalLayout {
         width: 190px;
         alignment: start;
         padding-top: 6px;
-        Text { text: label; horizontal-alignment: right; }
+        SelText { text: label; horizontal-alignment: right; }
         if hint != "": Hint { text: hint; horizontal-alignment: right; }
     }
     VerticalLayout { alignment: start; @children }
@@ -162,7 +170,7 @@ component NavItem inherits Rectangle {
     HorizontalLayout {
         padding-left: 12px;
         padding-right: 8px;
-        Text {
+        SelText {
             text: label;
             vertical-alignment: center;
             color: selected ? Palette.selection-foreground : Palette.foreground;
@@ -173,7 +181,7 @@ component NavItem inherits Rectangle {
             y: (parent.height - self.height) / 2;
             border-radius: 9px;
             background: Theme.bad;
-            Text { text: badge; color: white; font-size: 11px; }
+            SelText { text: badge; color: white; font-size: 11px; }
         }
     }
 }
@@ -201,13 +209,13 @@ component FolderCard inherits Card {
             spacing: 10px;
             StatusDot { kind: st.state-kind; y: 6px; }
             VerticalLayout {
-                Text { text: st.name; font-size: 16px; font-weight: 600; }
+                SelText { text: st.name; font-size: 16px; font-weight: 600; }
                 Hint { text: st.email == "" ? st.account : st.email + "  ·  " + st.account; }
             }
             Rectangle { horizontal-stretch: 1; }
             VerticalLayout {
                 alignment: center;
-                Text {
+                SelText {
                     text: st.state;
                     color: Theme.state-color(st.state-kind);
                     font-weight: 600;
@@ -221,38 +229,38 @@ component FolderCard inherits Card {
             spacing: 6px;
             Row {
                 Hint { text: "Local folder"; width: 130px; }
-                Text { text: st.local; overflow: elide; }
+                SelText { text: st.local;  }
             }
             Row {
                 Hint { text: "Sync frequency"; width: 130px; }
-                Text { text: st.interval; }
+                SelText { text: st.interval; }
             }
             if st.remote-size != "": Row {
                 Hint { text: "In the cloud"; width: 130px; }
-                Text { text: st.remote-size; }
+                SelText { text: st.remote-size; }
             }
             if st.local-size != "": Row {
                 Hint { text: "On this computer"; width: 130px; }
-                Text { text: st.local-size; }
+                SelText { text: st.local-size; }
             }
             Row {
                 Hint { text: "Last checked"; width: 130px; }
-                Text { text: st.last-sync == "" ? "—" : st.last-sync; }
+                SelText { text: st.last-sync == "" ? "—" : st.last-sync; }
             }
             Row {
                 Hint { text: "This session"; width: 130px; }
-                Text { text: st.uploaded + " uploaded, " + st.downloaded + " downloaded" + (st.pending > 0 ? ", " + st.pending + " pending" : ""); }
+                SelText { text: st.uploaded + " uploaded, " + st.downloaded + " downloaded" + (st.pending > 0 ? ", " + st.pending + " pending" : ""); }
             }
             if st.storage != "": Row {
                 Hint { text: "Cloud storage"; width: 130px; }
-                Text { text: st.storage; }
+                SelText { text: st.storage; }
             }
         }
         if st.blocked-deletes > 0: Rectangle {
             border-radius: 6px;
             background: Theme.warn.with-alpha(0.15);
             HorizontalBox {
-                Text {
+                SelText {
                     text: st.blocked-deletes + " deletions are being held back for safety. Check the folder, then allow them.";
                     wrap: word-wrap;
                     vertical-alignment: center;
@@ -265,13 +273,13 @@ component FolderCard inherits Card {
             border-radius: 6px;
             background: Theme.bad.with-alpha(0.12);
             HorizontalBox {
-                Text { text: "This account needs you to sign in again."; vertical-alignment: center; horizontal-stretch: 1; }
+                SelText { text: "This account needs you to sign in again."; vertical-alignment: center; horizontal-stretch: 1; }
                 Button { text: "Sign in…"; primary: true; clicked => { root.sign-in(); } }
             }
         }
         if st.errors.length > 0: VerticalLayout {
             spacing: 2px;
-            Text { text: "Recent problems"; font-weight: 600; color: Theme.bad; }
+            SelText { text: "Recent problems"; font-weight: 600; color: Theme.bad; }
             for e[i] in st.errors: Hint { text: e; visible: i < 3; height: i < 3 ? self.preferred-height : 0; }
         }
         HorizontalLayout {
@@ -311,7 +319,7 @@ component OverviewPage inherits VerticalBox {
     }
     if !daemon-running: Card {
         HorizontalBox {
-            Text {
+            SelText {
                 text: "The sync service is not running, so nothing is being kept in sync.";
                 wrap: word-wrap;
                 vertical-alignment: center;
@@ -323,7 +331,7 @@ component OverviewPage inherits VerticalBox {
     if daemon-running && statuses.length == 0: Card {
         VerticalBox {
             alignment: center;
-            Text { text: "No folders are being synced yet."; horizontal-alignment: center; font-size: 15px; }
+            SelText { text: "No folders are being synced yet."; horizontal-alignment: center; font-size: 15px; }
             Hint { text: "Add a Google account under Accounts, then add a folder to keep in sync."; horizontal-alignment: center; }
             HorizontalLayout {
                 alignment: center;
@@ -436,13 +444,13 @@ component FoldersPage inherits HorizontalBox {
                         }
                         if current.my-drive: HorizontalLayout {
                             spacing: 8px;
-                            Text { text: "Cloud folder"; width: 190px; horizontal-alignment: right; vertical-alignment: center; color: Palette.foreground.with-alpha(0.65); }
+                            SelText { text: "Cloud folder"; width: 190px; horizontal-alignment: right; vertical-alignment: center; color: Palette.foreground.with-alpha(0.65); }
                             LineEdit { text <=> current.remote; placeholder-text: "/ for all of My Drive, or /Documents"; }
                             Button { text: "Browse…"; enabled: current.account != ""; clicked => { root.browse-remote(); } }
                         }
                         if current.my-drive: HorizontalLayout {
                             spacing: 8px;
-                            Text { text: "Files on demand"; width: 190px; horizontal-alignment: right; vertical-alignment: center; color: Palette.foreground.with-alpha(0.65); }
+                            SelText { text: "Files on demand"; width: 190px; horizontal-alignment: right; vertical-alignment: center; color: Palette.foreground.with-alpha(0.65); }
                             if current.is-new: Switch { text: current.on-demand ? "On: downloads files when opened" : "Off: keeps everything here"; checked <=> current.on-demand; }
                             if !current.is-new: Switch {
                                 text: current.on-demand ? "On: downloads files when opened" : "Off: keeps everything here";
@@ -657,7 +665,7 @@ component AccountsPage inherits VerticalBox {
     if busy: HorizontalLayout {
         spacing: 8px;
         Spinner { indeterminate: true; width: 20px; height: 20px; }
-        Text { text: "Waiting for you to finish signing in in your browser…"; vertical-alignment: center; }
+        SelText { text: "Waiting for you to finish signing in in your browser…"; vertical-alignment: center; }
     }
     ScrollView {
         vertical-stretch: 1;
@@ -669,7 +677,7 @@ component AccountsPage inherits VerticalBox {
                     StatusDot { kind: a.expired || !a.signed-in ? 5 : 0; y: 8px; }
                     VerticalLayout {
                         horizontal-stretch: 1;
-                        Text { text: a.name; font-weight: 600; font-size: 15px; }
+                        SelText { text: a.name; font-weight: 600; font-size: 15px; }
                         Hint { text: (a.email == "" ? "e-mail not yet known" : a.email) + "  ·  " + (a.expired ? "sign-in expired or withdrawn: sign in again" : a.signed-in ? "signed in" : "not signed in") + "  ·  " + a.folders + " folder(s)"; }
                     }
                     Button { text: a.signed-in ? "Sign in again…" : "Sign in…"; enabled: !busy; clicked => { root.sign-in(a.name); } }
@@ -680,11 +688,11 @@ component AccountsPage inherits VerticalBox {
             }
             if adding: Card {
                 VerticalBox {
-                    Text { text: "Add a Google account"; font-size: 16px; font-weight: 600; }
+                    SelText { text: "Add a Google account"; font-size: 16px; font-weight: 600; }
                     Hint {
                         text: "DriftFolderSync signs in with an OAuth client from your own Google Cloud project, so no third party ever handles your data. It takes about five minutes, once; the same client can serve all your accounts.";
                     }
-                    Text { text: "1.  Create a project and enable the Google Drive API."; wrap: word-wrap; }
+                    SelText { text: "1.  Create a project and enable the Google Drive API."; wrap: word-wrap; }
                     HorizontalLayout {
                         padding-left: 24px;
                         spacing: 6px;
@@ -692,13 +700,13 @@ component AccountsPage inherits VerticalBox {
                         Button { text: "Enable the Drive API"; clicked => { root.open-url("https://console.cloud.google.com/apis/library/drive.googleapis.com"); } }
                         Rectangle { horizontal-stretch: 1; }
                     }
-                    Text { text: "2.  Configure the consent screen. Workspace admins: choose Internal. Otherwise choose External, add your account(s) as test users, then Publish the app so sign-ins don't expire after 7 days."; wrap: word-wrap; }
+                    SelText { text: "2.  Configure the consent screen. Workspace admins: choose Internal. Otherwise choose External, add your account(s) as test users, then Publish the app so sign-ins don't expire after 7 days."; wrap: word-wrap; }
                     HorizontalLayout {
                         padding-left: 24px;
                         Button { text: "Open consent screen settings"; clicked => { root.open-url("https://console.cloud.google.com/auth/overview"); } }
                         Rectangle { horizontal-stretch: 1; }
                     }
-                    Text { text: "3.  Create credentials → OAuth client ID → Desktop app, and paste the ID and secret below."; wrap: word-wrap; }
+                    SelText { text: "3.  Create credentials → OAuth client ID → Desktop app, and paste the ID and secret below."; wrap: word-wrap; }
                     HorizontalLayout {
                         padding-left: 24px;
                         Button { text: "Open credentials page"; clicked => { root.open-url("https://console.cloud.google.com/apis/credentials"); } }
@@ -760,13 +768,13 @@ component PreferencesPage inherits VerticalBox {
                     for l in fm-lines: HorizontalLayout {
                         spacing: 8px;
                         StatusDot { kind: l.kind; y: 4px; }
-                        Text { text: l.text; wrap: word-wrap; horizontal-stretch: 1; }
+                        SelText { text: l.text; wrap: word-wrap; horizontal-stretch: 1; }
                     }
                     if fm-result != "": Rectangle {
                         border-radius: 6px;
                         background: (fm-result-error ? Theme.bad : Theme.ok).with-alpha(0.12);
                         HorizontalBox {
-                            Text { text: fm-result; wrap: word-wrap; horizontal-stretch: 1; }
+                            SelText { text: fm-result; wrap: word-wrap; horizontal-stretch: 1; }
                         }
                     }
                     HorizontalLayout {
@@ -845,10 +853,10 @@ component ActivityPage inherits VerticalBox {
             for s in statuses: Card {
                 VerticalBox {
                     alignment: start;
-                    Text { text: s.name; font-weight: 600; }
+                    SelText { text: s.name; font-weight: 600; }
                     if s.recent.length == 0 && s.errors.length == 0: Hint { text: "Nothing yet in this session."; }
-                    for e in s.errors: Text { text: "⚠ " + e; color: Theme.bad; wrap: word-wrap; }
-                    for r in s.recent: Text { text: r; wrap: word-wrap; }
+                    for e in s.errors: SelText { text: "⚠ " + e; color: Theme.bad; wrap: word-wrap; }
+                    for r in s.recent: SelText { text: r; wrap: word-wrap; }
                 }
             }
         }
@@ -885,11 +893,11 @@ component AboutPage inherits VerticalBox {
         Image { source: @image-url("../data/icons/io.github.OnepointConsultingLtd.DriftFolderSync.svg"); width: 96px; height: 96px; }
         VerticalLayout {
             alignment: center;
-            Text { text: "DriftFolderSync"; font-size: 24px; font-weight: 600; }
+            SelText { text: "DriftFolderSync"; font-size: 24px; font-weight: 600; }
             Hint { text: "Version " + version; }
         }
     }
-    Text { text: "Real-time, two-way folder synchronisation with Google Drive for Linux."; wrap: word-wrap; }
+    SelText { text: "Real-time, two-way folder synchronisation with Google Drive for Linux."; wrap: word-wrap; }
     Hint {
         text: "Free software under the GNU General Public License, version 3 or later. DriftFolderSync is an independent project and is not affiliated with, endorsed by or sponsored by Google LLC. Google Drive is a trademark of Google LLC.";
     }
@@ -907,7 +915,7 @@ component AboutPage inherits VerticalBox {
             HorizontalLayout {
                 spacing: 8px;
                 if update-busy: Spinner { indeterminate: true; width: 20px; height: 20px; }
-                Text { text: update-status; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+                SelText { text: update-status; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
             }
             HorizontalLayout {
                 spacing: 8px;
@@ -946,13 +954,13 @@ component ConfirmDialog inherits Rectangle {
         VerticalLayout {
             padding: 16px;
             spacing: 12px;
-            Text { text: title; font-size: 18px; font-weight: 600; wrap: word-wrap; }
+            SelText { text: title; font-size: 18px; font-weight: 600; wrap: word-wrap; }
             ScrollView {
                 vertical-stretch: 1;
                 horizontal-scrollbar-policy: always-off;
                 VerticalLayout {
                     padding-right: 12px;
-                    Text { text: body; wrap: word-wrap; }
+                    SelText { text: body; wrap: word-wrap; }
                 }
             }
             HorizontalLayout {
@@ -979,8 +987,8 @@ component InstallDialog inherits Rectangle {
         drop-shadow-blur: 16px;
         drop-shadow-color: #0006;
         inner := VerticalBox {
-            Text { text: "Install DriftFolderSync?"; font-size: 18px; font-weight: 600; }
-            Text {
+            SelText { text: "Install DriftFolderSync?"; font-size: 18px; font-weight: 600; }
+            SelText {
                 text: "Move it to ~/Applications and add it to your application menu? Start at login, the file-manager integration and updates rely on it staying in one place.";
                 wrap: word-wrap;
             }
@@ -1017,7 +1025,7 @@ component TreeDialog inherits Rectangle {
         border-width: 1px;
         border-color: Palette.border;
         VerticalBox {
-            Text { text: title; font-size: 17px; font-weight: 600; }
+            SelText { text: title; font-size: 17px; font-weight: 600; }
             if note != "": Hint { text: note; }
             Rectangle {
                 vertical-stretch: 1;
@@ -1037,7 +1045,7 @@ component TreeDialog inherits Rectangle {
                             spacing: 6px;
                             Rectangle {
                                 width: 18px;
-                                Text {
+                                SelText {
                                     text: r.loading ? "…" : r.expandable ? (r.expanded ? "▾" : "▸") : "";
                                     vertical-alignment: center;
                                 }
@@ -1048,7 +1056,7 @@ component TreeDialog inherits Rectangle {
                                 enabled: r.enabled;
                                 toggled => { root.toggle(i); }
                             }
-                            Text {
+                            SelText {
                                 text: r.name;
                                 vertical-alignment: center;
                                 color: pick-mode && i == chosen ? Palette.selection-foreground
@@ -1180,7 +1188,7 @@ export component MainWindow inherits Window {
                     spacing: 8px;
                     padding-bottom: 14px;
                     Image { source: @image-url("../data/icons/io.github.OnepointConsultingLtd.DriftFolderSync.svg"); width: 32px; height: 32px; }
-                    Text { text: "DriftFolderSync"; font-weight: 600; vertical-alignment: center; }
+                    SelText { text: "DriftFolderSync"; font-weight: 600; vertical-alignment: center; }
                 }
                 NavItem { label: "Overview"; selected: page == 0; badge: problem-count; clicked => { page = 0; } }
                 NavItem { label: "Folders"; selected: page == 1; clicked => { page = 1; } }
@@ -1281,7 +1289,7 @@ export component MainWindow inherits Window {
                 height: toast-text.preferred-height + 20px;
                 border-radius: 8px;
                 background: toast-error ? Theme.bad : #303437;
-                toast-text := Text {
+                toast-text := SelText {
                     text: toast;
                     color: white;
                     wrap: word-wrap;
@@ -1367,12 +1375,12 @@ export component ShareWindow inherits Window {
     callback close-window();
 
     VerticalBox {
-        Text { text: item-name; font-size: 18px; font-weight: 600; overflow: elide; }
+        SelText { text: item-name; font-size: 18px; font-weight: 600;  }
         Hint { text: owner-text; }
         if busy: HorizontalLayout {
             spacing: 8px;
             Spinner { indeterminate: true; width: 18px; height: 18px; }
-            Text { text: "Talking to Google Drive…"; vertical-alignment: center; }
+            SelText { text: "Talking to Google Drive…"; vertical-alignment: center; }
         }
         GroupBox {
             title: "People with access";
@@ -1385,7 +1393,7 @@ export component ShareWindow inherits Window {
                         spacing: 8px;
                         VerticalLayout {
                             horizontal-stretch: 1;
-                            Text { text: p.name == "" ? p.email : p.name; overflow: elide; }
+                            SelText { text: p.name == "" ? p.email : p.name;  }
                             Hint { text: p.email + (p.note == "" ? "" : "  ·  " + p.note); }
                         }
                         if p.editable && p.role >= 0: ComboBox {
@@ -1394,7 +1402,7 @@ export component ShareWindow inherits Window {
                             current-index: p.role;
                             selected => { root.set-role(p.id, self.current-index); }
                         }
-                        if !p.editable || p.role < 0: Text { text: p.role-label; vertical-alignment: center; width: 130px; }
+                        if !p.editable || p.role < 0: SelText { text: p.role-label; vertical-alignment: center; width: 130px; }
                         if p.can-own && !busy: Button { text: "Make owner"; clicked => { root.make-owner(p.id); } }
                         if p.editable && !busy: Button { text: "Remove"; clicked => { root.remove(p.id); } }
                     }
@@ -1438,7 +1446,7 @@ export component ShareWindow inherits Window {
         if message != "": Rectangle {
             border-radius: 6px;
             background: (message-error ? Theme.bad : Theme.ok).with-alpha(0.12);
-            HorizontalBox { Text { text: message; wrap: word-wrap; horizontal-stretch: 1; } }
+            HorizontalBox { SelText { text: message; wrap: word-wrap; horizontal-stretch: 1; } }
         }
         HorizontalLayout {
             spacing: 8px;

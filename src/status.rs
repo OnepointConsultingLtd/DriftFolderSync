@@ -36,6 +36,12 @@ impl State {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PairStatus {
     pub name: String,
+    /// Which part of a folder on this computer this is (see `scopes::part_kind`).
+    #[serde(default)]
+    pub kind: String,
+    /// For a shared-drives part: the name of the group it belongs to.
+    #[serde(default)]
+    pub group: String,
     pub account: String,
     pub email: String,
     pub storage: String,

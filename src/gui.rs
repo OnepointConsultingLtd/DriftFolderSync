@@ -55,6 +55,97 @@ fn size_text(files: u64, bytes: u64, cycles: u64) -> String {
     format!("{} in {count} {unit}", crate::util::human_bytes(bytes))
 }
 
+/// How bad a state is, for showing a group's combined state.
+fn severity(s: State) -> u8 {
+    match s {
+        State::Idle => 0,
+        State::Paused => 1,
+        State::Starting => 2,
+        State::Syncing => 3,
+        State::Offline => 4,
+        State::Error => 5,
+        State::AuthRequired => 6,
+    }
+}
+
+/// The Overview's cards: My Drive folders first, then one card for each
+/// folder's shared drives, then "Shared with me".
+fn overview_rows(statuses: Vec<PairStatus>) -> Vec<PairStatus> {
+    let mut groups: std::collections::BTreeMap<String, Vec<PairStatus>> = Default::default();
+    let mut rows = vec![];
+    for s in statuses {
+        if s.kind == "shared-drive" && !s.group.is_empty() {
+            groups.entry(s.group.clone()).or_default().push(s);
+        } else {
+            rows.push(s);
+        }
+    }
+    for (name, parts) in groups {
+        rows.push(combine_group(name, parts));
+    }
+    let rank = |s: &PairStatus| match s.kind.as_str() {
+        "shared-drive" => 1,
+        "shared-with-me" => 2,
+        _ => 0,
+    };
+    rows.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name)));
+    rows
+}
+
+/// One card for a folder's shared drives: totals, the worst state, and the
+/// names of the drives in its message.
+fn combine_group(name: String, parts: Vec<PairStatus>) -> PairStatus {
+    let first = &parts[0];
+    let mut out = PairStatus {
+        name: name.clone(),
+        kind: "shared-drive".into(),
+        group: name,
+        account: first.account.clone(),
+        email: first.email.clone(),
+        storage: first.storage.clone(),
+        sync_interval: first.sync_interval.clone(),
+        // The shared-drives folder holding each drive's subfolder.
+        local: std::path::Path::new(&first.local).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        remote_url: "https://drive.google.com/drive/shared-drives".into(),
+        ..Default::default()
+    };
+    let worst = parts.iter().map(|p| p.state).max_by_key(|s| severity(*s)).unwrap_or_default();
+    out.state = worst;
+    let mut names: Vec<&str> = parts.iter().filter_map(|p| p.name.split(crate::scopes::SEP).nth(1)).collect();
+    names.sort_unstable();
+    out.message = format!(
+        "{} shared drive{}{}",
+        parts.len(),
+        if parts.len() == 1 { "" } else { "s" },
+        match names.len() {
+            0 => String::new(),
+            1..=3 => format!(": {}", names.join(", ")),
+            n => format!(": {}, … and {} more", names[..2].join(", "), n - 2),
+        }
+    );
+    for p in &parts {
+        out.pending += p.pending;
+        out.uploaded += p.uploaded;
+        out.downloaded += p.downloaded;
+        out.blocked_deletes += p.blocked_deletes;
+        out.cycles = out.cycles.max(p.cycles);
+        out.remote_files += p.remote_files;
+        out.remote_bytes += p.remote_bytes;
+        out.local_files += p.local_files;
+        out.local_bytes += p.local_bytes;
+        out.last_sync = out.last_sync.clone().max(p.last_sync.clone());
+        out.recent.extend(p.recent.iter().cloned());
+        out.errors.extend(p.errors.iter().cloned());
+    }
+    while out.recent.len() > 20 {
+        out.recent.pop_front();
+    }
+    while out.errors.len() > 20 {
+        out.errors.pop_front();
+    }
+    out
+}
+
 fn status_row(p: &PairStatus) -> FolderStatus {
     let kind = match p.state {
         State::Idle => 0,
@@ -690,7 +781,7 @@ pub fn run(rt: Handle) -> Result<()> {
                     let Some(ui) = w.upgrade() else { return };
                     ui.set_daemon_running(st.is_some());
                     let rows: Vec<FolderStatus> =
-                        st.and_then(|r| r.status).unwrap_or_default().iter().map(status_row).collect();
+                        overview_rows(st.and_then(|r| r.status).unwrap_or_default()).iter().map(status_row).collect();
                     let problems = rows
                         .iter()
                         .filter(|r| r.state_kind == 4 || r.state_kind == 5 || r.blocked_deletes > 0)
@@ -1588,6 +1679,7 @@ fn startup_checks(app: &Rc<App>) {
     }
     install::ensure_command_link();
     install::ensure_icon();
+    install::ensure_file_types();
     crate::integration::refresh_if_installed();
     show_integration(&ui);
     let integration = install::integration();
@@ -1865,5 +1957,40 @@ mod tests {
     #[test]
     fn ansi() {
         assert_eq!(strip_ansi("\u{1b}[2mhi\u{1b}[0m there"), "hi there");
+    }
+}
+
+#[cfg(test)]
+mod overview_tests {
+    use super::*;
+
+    fn part(name: &str, kind: &str, group: &str, local: &str, state: State, pending: usize) -> PairStatus {
+        PairStatus {
+            name: name.into(),
+            kind: kind.into(),
+            group: group.into(),
+            local: local.into(),
+            state,
+            pending,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn my_drives_first_and_shared_drives_as_one_card() {
+        let rows = overview_rows(vec![
+            part("Team › Sales", "shared-drive", "Team › Shared drives", "/h/Team/Shared drives/Sales", State::Idle, 2),
+            part("Team › Shared with me", "shared-with-me", "", "/h/Team/Shared with me", State::Idle, 0),
+            part("Team › documents", "my-drive", "", "/h/Team/documents", State::Idle, 0),
+            part("BK", "", "", "/h/BK", State::Idle, 0),
+            part("Team › Finance", "shared-drive", "Team › Shared drives", "/h/Team/Shared drives/Finance", State::Error, 3),
+        ]);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["BK", "Team › documents", "Team › Shared drives", "Team › Shared with me"]);
+        let group = &rows[2];
+        assert_eq!(group.message, "2 shared drives: Finance, Sales");
+        assert_eq!(group.pending, 5, "totals add up");
+        assert_eq!(group.state, State::Error, "the worst state shows");
+        assert_eq!(group.local, "/h/Team/Shared drives", "opens the shared-drives folder");
     }
 }

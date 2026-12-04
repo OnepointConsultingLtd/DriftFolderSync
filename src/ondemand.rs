@@ -1359,6 +1359,8 @@ pub async fn run(env: Env, mut cmd_rx: mpsc::UnboundedReceiver<Command>) {
     let name = env.cfg.name.clone();
     env.status.update(&name, |s| {
         s.account = env.cfg.account.clone();
+        s.kind = crate::scopes::part_kind(&env.cfg).into();
+        s.group = crate::scopes::group_of(&env.cfg).unwrap_or_default();
         s.email = env.email.clone();
         s.local = env.cfg.local.display().to_string();
         s.state = State::Starting;

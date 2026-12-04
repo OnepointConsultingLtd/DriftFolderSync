@@ -16,6 +16,31 @@ use crate::util::remote_to_local_name;
 /// Separates a folder's name from the part of it (one drive) in names.
 pub const SEP: &str = " › ";
 
+/// What a sync folder is, for the Overview: "my-drive", "shared-drive",
+/// "shared-with-me", or "" for a folder that isn't one part of several.
+pub fn part_kind(p: &SyncPair) -> &'static str {
+    if !p.name.contains(SEP) {
+        return "";
+    }
+    if p.scope == Scope::SharedWithMe {
+        "shared-with-me"
+    } else if !p.shared_drive.is_empty() {
+        "shared-drive"
+    } else {
+        "my-drive"
+    }
+}
+
+/// The name of the group a shared-drive part belongs to (all of a folder's
+/// shared drives), shown as one card in the Overview.
+pub fn group_of(p: &SyncPair) -> Option<String> {
+    if part_kind(p) != "shared-drive" {
+        return None;
+    }
+    let label = if p.shared_drives_name.is_empty() { "Shared drives" } else { &p.shared_drives_name };
+    Some(format!("{}{SEP}{label}", parent_name(&p.name)))
+}
+
 /// The configured folder an internal part belongs to.
 pub fn parent_name(name: &str) -> &str {
     name.split(SEP).next().unwrap_or(name)

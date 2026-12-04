@@ -120,6 +120,41 @@ pub fn ensure_icon() {
     }
 }
 
+/// Make the cloud document types (.gdoc, .gslides, …) known to the desktop
+/// and open them with DriftFolderSync, which opens them in the browser.
+/// Installs made by AppImageLauncher never run our own installer, so this
+/// runs on every start. The default is set only if nothing else is set.
+pub fn ensure_file_types() {
+    let Some(me) = paths::appimage() else { return };
+    let mut changed = false;
+    for (path, text) in [(open_desktop(), with_exec(DESKTOP_OPEN, &me)), (mime_file(), MIME_XML.to_string())] {
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+            if std::fs::create_dir_all(path.parent().unwrap()).is_ok() && std::fs::write(&path, &text).is_ok() {
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        refresh_caches();
+        info!("registered the cloud document file types");
+    }
+    let mime = "application/x-driftfoldersync-link";
+    let desktop = format!("{APP_ID}.Open.desktop");
+    let config = match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => paths::home().join(".config"),
+    };
+    let _ = std::fs::create_dir_all(&config); // xdg-mime writes its settings here
+    // Only our own entry counts: `xdg-mime query` would report the default
+    // for JSON (the type is a kind of JSON) and wrongly count it as set.
+    let list = config.join("mimeapps.list");
+    let set = std::fs::read_to_string(&list).is_ok_and(|t| t.lines().any(|l| l.starts_with(&format!("{mime}="))));
+    if !set {
+        let _ = std::process::Command::new("xdg-mime").args(["default", &desktop, mime]).status();
+        info!("set DriftFolderSync as the program for cloud documents");
+    }
+}
+
 /// Point `link` at `me` unless something else owns that name. True if changed.
 fn link_command(link: &Path, me: &Path) -> bool {
     match std::fs::read_link(link) {

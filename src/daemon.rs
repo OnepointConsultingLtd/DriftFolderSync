@@ -36,6 +36,7 @@ struct Running {
     tx: mpsc::UnboundedSender<Command>,
     interrupt: Arc<Notify>,
     handle: JoinHandle<()>,
+    group: String,
 }
 
 /// How to reach a running folder: its commands and its interrupt.
@@ -43,6 +44,15 @@ struct Running {
 pub struct PairHandle {
     tx: mpsc::UnboundedSender<Command>,
     interrupt: Arc<Notify>,
+    /// The Overview group this part belongs to (its own name if none).
+    group: String,
+}
+
+impl PairHandle {
+    /// True if a command for `target` (a folder, a part, or a group) is for this part.
+    fn is(&self, name: &str, target: &str) -> bool {
+        name == target || crate::scopes::belongs_to(name, target) || self.group == target
+    }
 }
 
 /// Shared control surface used by the IPC server and the tray.
@@ -65,7 +75,7 @@ impl Controller {
             Some(p) => {
                 let mut found = false;
                 for (n, h) in m.iter() {
-                    if n == p || crate::scopes::belongs_to(n, p) {
+                    if h.is(n, p) {
                         let _ = h.tx.send(mk());
                         found = true;
                     }
@@ -91,13 +101,18 @@ impl Controller {
             // Act now, even in the middle of a long sync pass.
             let m = self.pairs.lock().unwrap();
             for (n, h) in m.iter() {
-                if pair.is_none_or(|p| p == n || crate::scopes::belongs_to(n, p)) {
+                if pair.is_none_or(|p| h.is(n, p)) {
                     h.interrupt.notify_waiters();
                 }
             }
         }
+        // Pausing one part (or a group of shared drives) lasts until the
+        // service restarts; pausing a folder or everything is remembered.
+        if pair.is_some_and(|p| p.contains(crate::scopes::SEP)) {
+            return Ok(());
+        }
         let mut names: Vec<String> = match pair {
-            Some(p) => vec![crate::scopes::parent_name(p).to_string()],
+            Some(p) => vec![p.to_string()],
             None => self.pairs.lock().unwrap().keys().map(|n| crate::scopes::parent_name(n).to_string()).collect(),
         };
         names.sort();
@@ -224,7 +239,8 @@ async fn start_pairs(
             } else {
                 tokio::spawn(engine::run(env, rx))
             };
-            out.insert(pair.name.clone(), Running { tx, interrupt, handle });
+            let group = crate::scopes::group_of(&pair).unwrap_or_else(|| pair.name.clone());
+            out.insert(pair.name.clone(), Running { tx, interrupt, handle, group });
         }
     }
     out
@@ -281,7 +297,7 @@ pub async fn run(no_tray: bool) -> Result<()> {
     let mut running = start_pairs(&cfg, &http, &db, &status, &bandwidth).await;
 
     let ctl = Controller {
-        pairs: Arc::new(Mutex::new(running.iter().map(|(k, v)| (k.clone(), PairHandle { tx: v.tx.clone(), interrupt: v.interrupt.clone() })).collect())),
+        pairs: Arc::new(Mutex::new(running.iter().map(|(k, v)| (k.clone(), PairHandle { tx: v.tx.clone(), interrupt: v.interrupt.clone(), group: v.group.clone() })).collect())),
         status: status.clone(),
         quit: Arc::new(Notify::new()),
         reload: Arc::new(Notify::new()),
@@ -381,7 +397,7 @@ pub async fn run(no_tray: bool) -> Result<()> {
                 }
                 http = http_client(&cfg)?;
                 running = start_pairs(&cfg, &http, &db, &status, &bandwidth).await;
-                *ctl.pairs.lock().unwrap() = running.iter().map(|(k, v)| (k.clone(), PairHandle { tx: v.tx.clone(), interrupt: v.interrupt.clone() })).collect();
+                *ctl.pairs.lock().unwrap() = running.iter().map(|(k, v)| (k.clone(), PairHandle { tx: v.tx.clone(), interrupt: v.interrupt.clone(), group: v.group.clone() })).collect();
             }
             _ = ctl.reload.notified() => {
                 match Config::load() {
@@ -393,7 +409,7 @@ pub async fn run(no_tray: bool) -> Result<()> {
                         http = http_client(&cfg)?;
                         running = start_pairs(&cfg, &http, &db, &status, &bandwidth).await;
                         *ctl.pairs.lock().unwrap() =
-                            running.iter().map(|(k, v)| (k.clone(), PairHandle { tx: v.tx.clone(), interrupt: v.interrupt.clone() })).collect();
+                            running.iter().map(|(k, v)| (k.clone(), PairHandle { tx: v.tx.clone(), interrupt: v.interrupt.clone(), group: v.group.clone() })).collect();
                     }
                     Err(e) => error!("not reloading, configuration is invalid: {e:#}"),
                 }
