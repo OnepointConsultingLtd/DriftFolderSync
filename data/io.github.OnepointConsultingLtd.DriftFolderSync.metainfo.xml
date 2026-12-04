@@ -36,6 +36,9 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.10" date="2026-12-04">
+      <description><p>A folder on this computer can hold any combination of My Drive, Shared drives and Shared with me, each with its own name; My Drive has its own cloud path and its own files-on-demand choice. Sign-in problems right after login no longer raise alerts while the keyring settles.</p></description>
+    </release>
     <release version="0.1.9" date="2026-12-03">
       <description><p>Fixes: the switch-mode confirmation text now scrolls and the dialog fits the window.</p></description>
     </release>
