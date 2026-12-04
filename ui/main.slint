@@ -170,7 +170,8 @@ component NavItem inherits Rectangle {
     HorizontalLayout {
         padding-left: 12px;
         padding-right: 8px;
-        SelText {
+        // Plain text here: the menu items must receive clicks.
+        Text {
             text: label;
             vertical-alignment: center;
             color: selected ? Palette.selection-foreground : Palette.foreground;
@@ -181,7 +182,7 @@ component NavItem inherits Rectangle {
             y: (parent.height - self.height) / 2;
             border-radius: 9px;
             background: Theme.bad;
-            SelText { text: badge; color: white; font-size: 11px; }
+            Text { text: badge; color: white; font-size: 11px; }
         }
     }
 }
@@ -1045,7 +1046,7 @@ component TreeDialog inherits Rectangle {
                             spacing: 6px;
                             Rectangle {
                                 width: 18px;
-                                SelText {
+                                Text {
                                     text: r.loading ? "…" : r.expandable ? (r.expanded ? "▾" : "▸") : "";
                                     vertical-alignment: center;
                                 }
@@ -1056,7 +1057,8 @@ component TreeDialog inherits Rectangle {
                                 enabled: r.enabled;
                                 toggled => { root.toggle(i); }
                             }
-                            SelText {
+                            // Plain text: clicks on the name select the row.
+                            Text {
                                 text: r.name;
                                 vertical-alignment: center;
                                 color: pick-mode && i == chosen ? Palette.selection-foreground
