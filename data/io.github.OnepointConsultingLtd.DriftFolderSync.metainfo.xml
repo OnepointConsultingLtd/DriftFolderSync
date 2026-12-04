@@ -36,6 +36,9 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.11" date="2026-12-04">
+      <description><p>Overview: My Drive folders first, and all of a folder's shared drives in one card. All text can be selected and copied. Google Docs, Sheets and Slides link files open in the browser when double-clicked.</p></description>
+    </release>
     <release version="0.1.10" date="2026-12-04">
       <description><p>A folder on this computer can hold any combination of My Drive, Shared drives and Shared with me, each with its own name; My Drive has its own cloud path and its own files-on-demand choice. Sign-in problems right after login no longer raise alerts while the keyring settles.</p></description>
     </release>
