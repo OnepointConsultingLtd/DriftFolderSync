@@ -7,11 +7,30 @@
 
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tracing::warn;
 
 use crate::paths;
+
+static STARTED: OnceLock<Instant> = OnceLock::new();
+
+/// How long after start-up a missing sign-in is treated as "the keyring
+/// isn't ready yet" rather than "signed out". Right after logging in the
+/// keyring can briefly return nothing, or fail to decrypt, before it settles.
+const SETTLE: Duration = Duration::from_secs(180);
+
+/// Call once at start-up.
+pub fn mark_started() {
+    STARTED.get_or_init(Instant::now);
+}
+
+/// True during the first few minutes after start-up.
+pub fn settling() -> bool {
+    STARTED.get().is_some_and(|t| t.elapsed() < SETTLE)
+}
 
 fn attrs(account: &str) -> HashMap<&str, &str> {
     let mut m = HashMap::new();
@@ -67,12 +86,15 @@ pub async fn store(account: &str, refresh_token: &str) -> Result<()> {
 
 pub async fn load(account: &str) -> Result<Option<String>> {
     if let Ok(k) = keyring().await {
-        if let Ok(items) = k.search_items(&attrs(account)).await {
-            if let Some(item) = items.first() {
-                let _ = item.unlock().await;
-                let s = item.secret().await?;
-                return Ok(Some(String::from_utf8_lossy(&s).into_owned()));
-            }
+        // A failed search is not "signed out": report it as a passing problem.
+        let items = k
+            .search_items(&attrs(account))
+            .await
+            .context("reading the keyring")?;
+        if let Some(item) = items.first() {
+            let _ = item.unlock().await;
+            let s = item.secret().await.context("reading the sign-in from the keyring")?;
+            return Ok(Some(String::from_utf8_lossy(&s).into_owned()));
         }
     }
     match std::fs::read_to_string(fallback_path(account)) {

@@ -277,6 +277,7 @@ fn init_logging(daemon: bool) {
 }
 
 fn main() {
+    secrets::mark_started();
     let cli = Cli::parse();
     let cmd = cli.cmd.unwrap_or(Cmd::Gui);
     init_logging(matches!(cmd, Cmd::Daemon { .. }));

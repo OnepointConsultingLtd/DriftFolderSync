@@ -228,9 +228,14 @@ impl TokenProvider {
                 return Ok(tok.clone());
             }
         }
-        let refresh = secrets::load(&self.account.name)
-            .await?
-            .ok_or_else(|| AuthError::NotLoggedIn(self.account.name.clone()))?;
+        let refresh = match secrets::load(&self.account.name).await? {
+            Some(r) => r,
+            // Just after start-up the keyring may not have returned it yet.
+            None if secrets::settling() => {
+                anyhow::bail!("the keyring hasn't returned the sign-in for '{}' yet; retrying", self.account.name)
+            }
+            None => return Err(AuthError::NotLoggedIn(self.account.name.clone()).into()),
+        };
         let mut form = vec![
             ("refresh_token", refresh.as_str()),
             ("client_id", self.account.client_id.as_str()),
