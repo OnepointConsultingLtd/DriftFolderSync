@@ -2,7 +2,8 @@
 
 Real-time, two-way synchronisation between folders on Linux and Google Drive,
 with several Google accounts side by side. Written in Rust and packaged as an
-AppImage for Ubuntu 26.04 and newer.
+AppImage for Ubuntu 26.04, Fedora 44 and other current distributions
+([which ones](#appimage-from-a-release-easiest)).
 
 > **DriftFolderSync is an independent, unofficial project.** It is not affiliated
 > with, endorsed by or sponsored by Google LLC. "Google Drive", "Google Docs"
@@ -75,8 +76,21 @@ Compared with Drive for desktop (Windows/macOS):
 
 ### AppImage from a release (easiest)
 
-Needs Ubuntu 26.04 or newer, or another distribution of that age (Kubuntu,
-Linux Mint, Fedora, Arch, …). Download `DriftFolderSync-<version>-x86_64.AppImage`
+Works on 64-bit Intel/AMD Linux with **glibc 2.43 or newer** (check with
+`ldd --version`). That includes:
+
+- Ubuntu 26.04 and newer, and its flavours (Kubuntu, Xubuntu, Ubuntu MATE, …)
+- distributions based on Ubuntu 26.04, such as Linux Mint 23
+- Fedora 44 and newer
+- Arch Linux, Manjaro, EndeavourOS and openSUSE Tumbleweed (kept up to date)
+
+It does **not** start on older bases: Ubuntu 24.04 and what is built on it
+(Linux Mint 22, Pop!_OS 24.04, Zorin OS 18, elementary OS 8, KDE neon),
+Debian 13 or RHEL/Rocky/Alma 10.
+
+It also needs FUSE 3 (`fusermount3`, installed by default on the systems
+above) and a keyring that offers the Secret Service: GNOME Keyring, or KWallet
+on KDE Plasma. Download `DriftFolderSync-<version>-x86_64.AppImage`
 from the [Releases page](https://github.com/OnepointConsultingLtd/DriftFolderSync/releases),
 then:
 
