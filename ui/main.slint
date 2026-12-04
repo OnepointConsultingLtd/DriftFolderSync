@@ -1352,7 +1352,8 @@ export struct ShareRow {
 export component ShareWindow inherits Window {
     title: "Sharing and ownership — " + item-name;
     icon: @image-url("../data/icons/io.github.OnepointConsultingLtd.DriftFolderSync.svg");
-    preferred-width: 620px;
+    preferred-width: 680px;
+    min-width: 600px;
     preferred-height: 560px;
     in property <string> item-name;
     in property <string> owner-text;
@@ -1387,7 +1388,9 @@ export component ShareWindow inherits Window {
         GroupBox {
             title: "People with access";
             vertical-stretch: 1;
+            min-height: 160px;
             ScrollView {
+                vertical-stretch: 1;
                 VerticalLayout {
                     alignment: start;
                     spacing: 6px;
@@ -1399,12 +1402,13 @@ export component ShareWindow inherits Window {
                             Hint { text: p.email + (p.note == "" ? "" : "  ·  " + p.note); }
                         }
                         if p.editable && p.role >= 0: ComboBox {
-                            width: 130px;
+                            min-width: 150px;
+                            horizontal-stretch: 0;
                             model: ["Viewer", "Commenter", "Editor"];
                             current-index: p.role;
                             selected => { root.set-role(p.id, self.current-index); }
                         }
-                        if !p.editable || p.role < 0: SelText { text: p.role-label; vertical-alignment: center; width: 130px; }
+                        if !p.editable || p.role < 0: SelText { text: p.role-label; vertical-alignment: center; min-width: 150px; horizontal-stretch: 0; }
                         if p.can-own && !busy: Button { text: "Make owner"; clicked => { root.make-owner(p.id); } }
                         if p.editable && !busy: Button { text: "Remove"; clicked => { root.remove(p.id); } }
                     }
@@ -1413,10 +1417,11 @@ export component ShareWindow inherits Window {
         }
         if can-share: GroupBox {
             title: "Add people";
+            vertical-stretch: 0;
             HorizontalLayout {
                 spacing: 6px;
                 LineEdit { text <=> new-email; placeholder-text: "name@example.com"; horizontal-stretch: 1; }
-                ComboBox { width: 130px; model: ["Viewer", "Commenter", "Editor"]; current-index <=> new-role; }
+                ComboBox { min-width: 150px; horizontal-stretch: 0; model: ["Viewer", "Commenter", "Editor"]; current-index <=> new-role; }
                 CheckBox { text: "Notify"; checked <=> notify; }
                 Button {
                     text: "Share";
@@ -1428,6 +1433,7 @@ export component ShareWindow inherits Window {
         }
         if can-share: GroupBox {
             title: "General access";
+            vertical-stretch: 0;
             HorizontalLayout {
                 spacing: 6px;
                 ComboBox {
@@ -1437,7 +1443,8 @@ export component ShareWindow inherits Window {
                     selected => { root.set-link(link-mode, link-role); }
                 }
                 if link-mode > 0: ComboBox {
-                    width: 130px;
+                    min-width: 150px;
+                    horizontal-stretch: 0;
                     model: ["Viewer", "Commenter", "Editor"];
                     current-index <=> link-role;
                     selected => { root.set-link(link-mode, link-role); }

@@ -135,6 +135,10 @@ struct SendRc(Rc<Ctx>);
 unsafe impl Send for SendRc {}
 
 pub fn run(rt: Handle, path: &Path) -> Result<()> {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("DRIFTFOLDERSYNC_SNAPSHOT_DIR") {
+        return snapshot(std::path::PathBuf::from(dir));
+    }
     let target = sharing::resolve(path)?;
     let drive = Arc::new(sharing::client(&target.account)?);
     let ui = ShareWindow::new()?;
@@ -267,6 +271,63 @@ pub fn run(rt: Handle, path: &Path) -> Result<()> {
             }
         });
     }
+    ui.run()?;
+    Ok(())
+}
+
+/// Debug builds: render the window with sample data at two widths
+/// (`DRIFTFOLDERSYNC_SNAPSHOT_DIR=… driftfoldersync share x`).
+#[cfg(debug_assertions)]
+fn snapshot(dir: std::path::PathBuf) -> Result<()> {
+    let _ = std::fs::create_dir_all(&dir);
+    let ui = ShareWindow::new()?;
+    ui.set_item_name(ss("audio-broadcast.mp4"));
+    ui.set_owner_text(ss("In a shared drive: it belongs to the organisation, not to one person."));
+    let row = |name: &str, email: &str, role: i32, label: &str, editable: bool, note: &str| ShareRow {
+        id: ss(email),
+        name: ss(name),
+        email: ss(email),
+        role,
+        role_label: ss(label),
+        editable,
+        can_own: false,
+        note: ss(note),
+    };
+    ui.set_people(ModelRc::from(Rc::new(VecModel::from(vec![
+        row("BK Sasha", "sasha@bkconnect.net", -1, "Manager", false, "from the folder or shared drive"),
+        row("Simon Blandford", "simon.blandford@bkconnect.net", -1, "Manager", false, "you, from the folder or shared drive"),
+        row("Guest Editor", "guest@example.com", 2, "Editor", true, ""),
+    ]))));
+    ui.set_can_share(true);
+    ui.set_domain(ss("bkconnect.net"));
+    ui.set_link_mode(2);
+    ui.set_link_role(0);
+    ui.set_new_email(ss(""));
+    let w = ui.as_weak();
+    let step = Rc::new(std::cell::Cell::new(0));
+    let timer = Box::leak(Box::new(slint::Timer::default()));
+    timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(900), move || {
+        let Some(ui) = w.upgrade() else { return };
+        let n = step.get();
+        if n > 0 {
+            if let Ok(buf) = ui.window().take_snapshot() {
+                let mut ppm = format!("P6\n{} {}\n255\n", buf.width(), buf.height()).into_bytes();
+                for p in buf.as_slice() {
+                    ppm.extend_from_slice(&[p.r, p.g, p.b]);
+                }
+                let _ = std::fs::write(dir.join(format!("share-{n}.ppm")), ppm);
+            }
+        }
+        match n {
+            0 => ui.window().set_size(slint::LogicalSize::new(680.0, 600.0)),
+            1 => ui.window().set_size(slint::LogicalSize::new(600.0, 600.0)),
+            _ => {
+                let _ = slint::quit_event_loop();
+                return;
+            }
+        }
+        step.set(n + 1);
+    });
     ui.run()?;
     Ok(())
 }
