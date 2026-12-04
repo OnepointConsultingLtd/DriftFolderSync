@@ -36,6 +36,9 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.12" date="2026-12-04">
+      <description><p>The side menu responds to clicks again. Sharing window: drop-downs no longer overlap or run off the edge, and Add people suggests people already seen for the account as you type.</p></description>
+    </release>
     <release version="0.1.11" date="2026-12-04">
       <description><p>Overview: My Drive folders first, and all of a folder's shared drives in one card. All text can be selected and copied. Google Docs, Sheets and Slides link files open in the browser when double-clicked.</p></description>
     </release>
