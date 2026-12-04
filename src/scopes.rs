@@ -1,7 +1,9 @@
-//! Folders that cover more than one cloud folder ("All my shared drives",
-//! "My Drive and shared drives") are run as one internal folder per drive,
-//! named "<folder> › <part>". Each behaves like an ordinary folder (full
-//! copy or on demand) and follows the parent's settings.
+//! Folders on this computer that hold more than one cloud part ("My Drive",
+//! "Shared drives", "Shared with me"). Each part runs as its own sync folder
+//! named "<folder> › <part>", a normal full-copy or on-demand folder.
+//!
+//! Only "My Drive" can be a full copy: shared drives and "Shared with me"
+//! are always on demand, because their owners control how much they add.
 
 use std::path::PathBuf;
 
@@ -14,10 +16,6 @@ use crate::util::remote_to_local_name;
 /// Separates a folder's name from the part of it (one drive) in names.
 pub const SEP: &str = " › ";
 
-pub const MY_DRIVE: &str = "My Drive";
-pub const SHARED_DRIVES: &str = "Shared drives";
-pub const SHARED_WITH_ME: &str = "Shared with me";
-
 /// The configured folder an internal part belongs to.
 pub fn parent_name(name: &str) -> &str {
     name.split(SEP).next().unwrap_or(name)
@@ -28,39 +26,67 @@ pub fn belongs_to(name: &str, folder: &str) -> bool {
     parent_name(name) == folder
 }
 
-fn part(p: &SyncPair, label: &str, local: PathBuf, scope: Scope, shared_drive: &str) -> SyncPair {
+/// A safe local folder name for a drive (names may contain '/').
+pub fn folder_name(name: &str) -> String {
+    let n = remote_to_local_name(name.trim());
+    if n.is_empty() || n == "." || n == ".." { "Unnamed drive".into() } else { n }
+}
+
+fn part(p: &SyncPair, label: &str, local: PathBuf, scope: Scope, shared_drive: &str, on_demand: bool) -> SyncPair {
     let mut s = p.clone();
     s.name = format!("{}{SEP}{label}", p.name);
     s.local = local;
     s.scope = scope;
     s.shared_drive = shared_drive.to_string();
     s.remote = "/".into();
+    s.files_on_demand = on_demand;
+    s.my_drive = false;
+    s.shared_drives = false;
+    s.shared_with_me = false;
     s
 }
 
-/// A safe local folder name for a drive (names may contain '/').
-fn folder_name(name: &str) -> String {
-    let n = remote_to_local_name(name.trim());
-    if n.is_empty() || n == "." || n == ".." { "Unnamed drive".into() } else { n }
+/// The "My Drive" part of a combined folder, if it has one. Its cloud path
+/// is the folder's `remote`; its local folder is `my_drive_name`. Needs no
+/// network access.
+pub fn my_drive_part(p: &SyncPair) -> Option<SyncPair> {
+    if !p.my_drive {
+        return None;
+    }
+    let mut s = part(p, &p.my_drive_name, p.local.join(&p.my_drive_name), Scope::Folder, "", p.files_on_demand);
+    s.remote = p.remote.clone();
+    Some(s)
 }
 
-/// The folders to actually run for `p`.
-pub async fn expand(p: &SyncPair, drive: &DriveClient) -> Result<Vec<SyncPair>> {
+/// The folder whose files-on-demand setting a switch changes: for a combined
+/// folder that is its "My Drive" part (the only part that can switch).
+pub fn switch_target(p: &SyncPair) -> Option<SyncPair> {
+    match p.normalized().scope {
+        Scope::Combined => my_drive_part(&p.normalized()),
+        _ => Some(p.clone()),
+    }
+}
+
+/// The folders to actually run for `configured`.
+pub async fn expand(configured: &SyncPair, drive: &DriveClient) -> Result<Vec<SyncPair>> {
+    let p = configured.normalized();
     Ok(match p.scope {
-        Scope::Folder | Scope::SharedWithMe => vec![p.clone()],
-        Scope::SharedDrives => drive
-            .shared_drives()
-            .await?
-            .into_iter()
-            .map(|(id, name)| part(p, &name, p.local.join(folder_name(&name)), Scope::Folder, &id))
-            .collect(),
-        Scope::Everything => {
-            let mut out = vec![part(p, MY_DRIVE, p.local.join(MY_DRIVE), Scope::Folder, "")];
-            for (id, name) in drive.shared_drives().await? {
-                out.push(part(p, &name, p.local.join(SHARED_DRIVES).join(folder_name(&name)), Scope::Folder, &id));
+        Scope::Folder | Scope::SharedWithMe | Scope::SharedDrives | Scope::Everything => vec![p],
+        Scope::Combined => {
+            let mut out = vec![];
+            if let Some(mine) = my_drive_part(&p) {
+                out.push(mine);
             }
-            if p.files_on_demand {
-                out.push(part(p, SHARED_WITH_ME, p.local.join(SHARED_WITH_ME), Scope::SharedWithMe, ""));
+            if p.shared_drives {
+                for (id, name) in drive.shared_drives().await? {
+                    let local = p.local.join(&p.shared_drives_name).join(folder_name(&name));
+                    out.push(part(&p, &name, local, Scope::Folder, &id, true));
+                }
+            }
+            if p.shared_with_me {
+                let local = p.local.join(&p.shared_with_me_name);
+                let label = if p.shared_with_me_name.is_empty() { "Shared with me" } else { &p.shared_with_me_name };
+                out.push(part(&p, label, local, Scope::SharedWithMe, "", true));
             }
             out
         }
@@ -79,5 +105,19 @@ mod tests {
         assert!(!belongs_to("Workshop", "Work"));
         assert_eq!(folder_name("Sales/EMEA"), "Sales／EMEA");
         assert_eq!(folder_name(".."), "Unnamed drive");
+    }
+
+    #[test]
+    fn my_drive_keeps_its_cloud_path_and_name_independently() {
+        let mut p = crate::accounts::new_pair("Onepoint", "work", std::path::Path::new("/h/Onepoint Drive"), "/documents").unwrap();
+        p.scope = Scope::Combined;
+        p.my_drive = true;
+        p.my_drive_name = "My Drive".into();
+        let mine = my_drive_part(&p).unwrap();
+        assert_eq!(mine.local, PathBuf::from("/h/Onepoint Drive/My Drive"), "local name unchanged");
+        assert_eq!(mine.remote, "/documents", "cloud path set on its own");
+        p.my_drive_name = "documents".into();
+        assert_eq!(my_drive_part(&p).unwrap().local, PathBuf::from("/h/Onepoint Drive/documents"));
+        assert_eq!(my_drive_part(&p).unwrap().remote, "/documents", "renaming leaves the cloud path alone");
     }
 }

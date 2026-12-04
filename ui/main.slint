@@ -58,7 +58,13 @@ export struct FolderConfig {
     acknowledge-abuse: bool,
     paused: bool,
     on-demand: bool,
-    scope: int,           // 0 one cloud folder, 1 all shared drives, 2 My Drive + shared drives, 3 shared with me
+    scope: int,           // 0 a folder from before the layout (one cloud folder); 1 combined (the parts below)
+    my-drive: bool,
+    my-drive-name: string,
+    shared-drives: bool,
+    shared-drives-name: string,
+    shared-with-me: bool,
+    shared-with-me-name: string,
 }
 
 export struct AccountRow {
@@ -408,18 +414,6 @@ component FoldersPage inherits HorizontalBox {
                             Button { text: "Browse…"; clicked => { root.browse-local(); } }
                         }
                     }
-                    Field {
-                        label: "Contains";
-                        hint: current.scope == 0 ? "One folder from My Drive (or a shared drive): this computer's folder mirrors it directly."
-                            : current.scope == 1 ? "Every shared drive you can see, one subfolder each; drives appear and disappear as your access changes."
-                            : current.scope == 2 ? "Subfolders “My Drive” and “Shared drives/…”" + (current.on-demand ? ", plus “Shared with me”." : " (with files on demand, also “Shared with me”).")
-                            : current.on-demand ? "Items other people have shared with you." : "Only available with files on demand: otherwise anyone sharing with you could fill this computer.";
-                        ComboBox {
-                            model: ["My Drive (one folder)", "Shared drives only", "My Drive and shared drives", "Shared with me"];
-                            current-index <=> current.scope;
-                            enabled: current.is-new;
-                        }
-                    }
                     if current.scope == 0: Field {
                         label: "Folder in the cloud";
                         hint: current.shared-drive == "" ? "In My Drive" : "In shared drive “" + current.shared-drive + "”";
@@ -429,20 +423,62 @@ component FoldersPage inherits HorizontalBox {
                             Button { text: "Browse…"; enabled: current.account != ""; clicked => { root.browse-remote(); } }
                         }
                     }
-                    Field {
+                    if current.scope == 1: VerticalLayout {
+                        spacing: 8px;
+                        Hint {
+                            text: "Each part is a folder inside “" + current.local + "”. Choose what goes in it. "
+                                + (current.is-new ? "" : "Changing a name or cloud path compares that part again.");
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            CheckBox { text: "My Drive"; checked <=> current.my-drive; width: 190px; }
+                            LineEdit { text <=> current.my-drive-name; enabled: current.my-drive; placeholder-text: "Folder name"; }
+                        }
+                        if current.my-drive: HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: "Cloud folder"; width: 190px; horizontal-alignment: right; vertical-alignment: center; color: Palette.foreground.with-alpha(0.65); }
+                            LineEdit { text <=> current.remote; placeholder-text: "/ for all of My Drive, or /Documents"; }
+                            Button { text: "Browse…"; enabled: current.account != ""; clicked => { root.browse-remote(); } }
+                        }
+                        if current.my-drive: HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: "Files on demand"; width: 190px; horizontal-alignment: right; vertical-alignment: center; color: Palette.foreground.with-alpha(0.65); }
+                            if current.is-new: Switch { text: current.on-demand ? "On: downloads files when opened" : "Off: keeps everything here"; checked <=> current.on-demand; }
+                            if !current.is-new: Switch {
+                                text: current.on-demand ? "On: downloads files when opened" : "Off: keeps everything here";
+                                checked: current.on-demand;
+                                toggled => { root.request-mode(self.checked); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            CheckBox { text: "Shared drives"; checked <=> current.shared-drives; width: 190px; }
+                            LineEdit { text <=> current.shared-drives-name; enabled: current.shared-drives; placeholder-text: "Folder name"; }
+                        }
+                        if current.shared-drives: Hint { text: "One subfolder per shared drive. Always files on demand: a drive's owners decide how much arrives."; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            CheckBox { text: "Shared with me"; checked <=> current.shared-with-me; width: 190px; }
+                            LineEdit { text <=> current.shared-with-me-name; enabled: current.shared-with-me; placeholder-text: "Folder name"; }
+                        }
+                        if current.shared-with-me: Hint { text: "Items other people have shared with you. Always files on demand."; }
+                    }
+                    if current.scope == 0: Field {
                         label: "Files on demand";
-                        hint: current.is-new
-                            ? (current.on-demand
-                                ? "Shows the whole cloud folder but downloads a file only when it's opened. Changes are uploaded when you save. The folder on this computer must be empty."
-                                : "Off: everything is copied to this computer and kept in sync both ways.")
-                            : (current.on-demand
-                                ? "This folder downloads files when they're opened."
-                                : "Everything is kept on this computer.") + " Switching shows what will happen first.";
+                        hint: current.on-demand ? "This folder downloads files when they're opened. Switching shows what will happen first."
+                            : "Everything is kept on this computer. Switching shows what will happen first.";
                         if current.is-new: Switch { checked <=> current.on-demand; }
                         if !current.is-new: Switch { checked: current.on-demand; toggled => { root.request-mode(self.checked); } }
                     }
-                    if !current.on-demand: Field {
+                    if current.scope == 0 && !current.on-demand: Field {
                         label: "Direction";
+                        ComboBox {
+                            model: ["Two-way (mirror)", "Upload only (backup)", "Download only"];
+                            current-index <=> current.mode;
+                        }
+                    }
+                    if current.scope == 1 && current.my-drive && !current.on-demand: Field {
+                        label: "Direction (My Drive)";
                         ComboBox {
                             model: ["Two-way (mirror)", "Upload only (backup)", "Download only"];
                             current-index <=> current.mode;

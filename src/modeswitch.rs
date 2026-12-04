@@ -363,7 +363,7 @@ fn finish_on_demand(db: &Db, cfg: &SyncPair, (moved, bytes, kept_n): (u64, u64, 
     if let Some(root) = db.get_kv(name, "root_id")? {
         db.set_kv(name, "listing_root", &root)?;
     }
-    config::set_pair_key(name, "files_on_demand", true.into())?;
+    config::set_pair_key(crate::scopes::parent_name(name), "files_on_demand", true.into())?;
     info!(pair = %name, "switched to files on demand: {moved} files ({}) kept offline, {kept_n} moved aside", human_bytes(bytes));
     let mut msg = format!("“{name}” now uses files on demand. All {moved} files ({}) are still available offline.", human_bytes(bytes));
     if kept_n > 0 {
@@ -400,7 +400,7 @@ pub fn to_full_copy(db: &Db, cfg: &SyncPair) -> Result<String> {
     let _ = std::fs::remove_dir_all(&cache);
     // The engine compares from scratch (its mapping record is gone).
     db.clear_pair(name)?;
-    config::set_pair_key(name, "files_on_demand", false.into())?;
+    config::set_pair_key(crate::scopes::parent_name(name), "files_on_demand", false.into())?;
     info!(pair = %name, "switched to a full copy: {placed} downloaded files moved into place");
     Ok(format!(
         "“{name}” is now a full copy. {placed} file(s) that were already downloaded are in place; the rest is downloading."

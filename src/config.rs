@@ -141,15 +141,19 @@ pub enum SymlinkMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum Scope {
-    /// One cloud folder (`remote`, in My Drive or `shared_drive`).
+    /// One cloud folder mirrored directly into `local` (`remote`, in My Drive
+    /// or `shared_drive`). Settings from before the folder layout existed.
     #[default]
     Folder,
-    /// Every shared drive, one subfolder each.
+    /// A folder on this computer holding any combination of "My Drive",
+    /// "Shared drives" and "Shared with me" (see the `my_drive*`,
+    /// `shared_drives*` and `shared_with_me*` settings).
+    Combined,
+    /// Older name for "Shared drives" in a folder; converted to `Combined`.
     SharedDrives,
-    /// "My Drive/" and "Shared drives/<name>/" (plus "Shared with me/" when
-    /// files are on demand), like Google Drive for desktop.
+    /// Older name for everything in a folder; converted to `Combined`.
     Everything,
-    /// Items others have shared with you (files on demand only).
+    /// Older name for "Shared with me"; converted to `Combined`.
     SharedWithMe,
 }
 
@@ -190,6 +194,24 @@ pub struct SyncPair {
     /// Name or ID of a shared drive. Empty = My Drive.
     #[serde(default)]
     pub shared_drive: String,
+    /// For `Combined` folders: include "My Drive" (its cloud path is `remote`,
+    /// its local folder name is `my_drive_name`).
+    #[serde(default)]
+    pub my_drive: bool,
+    #[serde(default = "default_my_drive_name")]
+    pub my_drive_name: String,
+    /// For `Combined` folders: include every shared drive, one subfolder each
+    /// inside `shared_drives_name`. Always on demand.
+    #[serde(default)]
+    pub shared_drives: bool,
+    #[serde(default = "default_shared_drives_name")]
+    pub shared_drives_name: String,
+    /// For `Combined` folders: include what others have shared with you, in
+    /// `shared_with_me_name`. Always on demand.
+    #[serde(default)]
+    pub shared_with_me: bool,
+    #[serde(default = "default_shared_with_me_name")]
+    pub shared_with_me_name: String,
     #[serde(default)]
     pub mode: SyncMode,
     /// How often changes are pushed/pulled: "realtime", or a duration such
@@ -247,6 +269,47 @@ pub struct SyncPair {
     /// now). The local folder must be empty.
     #[serde(default)]
     pub files_on_demand: bool,
+}
+
+pub fn default_my_drive_name() -> String {
+    "My Drive".into()
+}
+
+pub fn default_shared_drives_name() -> String {
+    "Shared drives".into()
+}
+
+pub fn default_shared_with_me_name() -> String {
+    "Shared with me".into()
+}
+
+impl SyncPair {
+    /// The same folder in the current layout: the older scope names become
+    /// `Combined` folders with the equivalent parts switched on.
+    pub fn normalized(&self) -> SyncPair {
+        let mut p = self.clone();
+        match self.scope {
+            // These kept their parts directly in the folder (no subfolder).
+            Scope::SharedDrives => {
+                p.scope = Scope::Combined;
+                p.shared_drives = true;
+                p.shared_drives_name = String::new();
+            }
+            Scope::Everything => {
+                p.scope = Scope::Combined;
+                p.my_drive = true;
+                p.shared_drives = true;
+                p.shared_with_me = self.files_on_demand;
+            }
+            Scope::SharedWithMe => {
+                p.scope = Scope::Combined;
+                p.shared_with_me = true;
+                p.shared_with_me_name = String::new();
+            }
+            Scope::Folder | Scope::Combined => {}
+        }
+        p
+    }
 }
 
 fn is_folder_scope(s: &Scope) -> bool {
@@ -338,8 +401,9 @@ impl Config {
         }
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading {}", path.display()))?;
-        let cfg: Config =
+        let mut cfg: Config =
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        cfg.pairs = cfg.pairs.iter().map(SyncPair::normalized).collect();
         cfg.validate()?;
         Ok(cfg)
     }
@@ -365,12 +429,11 @@ impl Config {
             if !p.local.is_absolute() {
                 bail!("sync '{}': local path must be absolute", p.name);
             }
-            if p.scope == Scope::SharedWithMe && !p.files_on_demand {
-                bail!(
-                    "sync '{}': \"Shared with me\" is only available with files on demand (otherwise other people \
-                     could make this computer download anything they share)",
-                    p.name
-                );
+            if p.name.contains(crate::scopes::SEP) {
+                bail!("sync name '{}' may not contain “›”", p.name);
+            }
+            if p.scope == Scope::Combined {
+                validate_combined(p)?;
             }
             parse_interval(&p.sync_interval)?;
             parse_duration(&p.remote_poll_interval)?;
@@ -392,6 +455,60 @@ impl Config {
     pub fn pair(&self, name: &str) -> Option<&SyncPair> {
         self.pairs.iter().find(|p| p.name == name)
     }
+}
+
+impl SyncPair {
+    /// The folders on this computer that are shown on demand, and so must be
+    /// empty before the first sync.
+    pub fn on_demand_dirs(&self) -> Vec<PathBuf> {
+        let p = self.normalized();
+        match p.scope {
+            Scope::Combined => {
+                let mut v = vec![];
+                if p.my_drive && p.files_on_demand {
+                    v.push(p.local.join(&p.my_drive_name));
+                }
+                if p.shared_drives {
+                    v.push(p.local.join(&p.shared_drives_name));
+                }
+                if p.shared_with_me {
+                    v.push(p.local.join(&p.shared_with_me_name));
+                }
+                v
+            }
+            _ if p.files_on_demand => vec![p.local.clone()],
+            _ => vec![],
+        }
+    }
+}
+
+/// The local names of a combined folder's parts must be usable and distinct.
+pub fn validate_combined(p: &SyncPair) -> Result<()> {
+    if !(p.my_drive || p.shared_drives || p.shared_with_me) {
+        bail!("sync '{}': choose at least one of My Drive, Shared drives and Shared with me", p.name);
+    }
+    let mut seen = std::collections::HashSet::new();
+    // An empty name puts the part directly in the folder (older folders only).
+    let mut check = |what: &str, n: &str, on: bool, empty_ok: bool| -> Result<()> {
+        if !on || (empty_ok && n.is_empty()) {
+            return Ok(());
+        }
+        let bad = n.trim().is_empty() || n.contains('/') || n.contains('\\') || n == "." || n == ".." || n.contains(crate::scopes::SEP);
+        if bad {
+            bail!("sync '{}': the name for {what} must not be empty or contain / or “›”", p.name);
+        }
+        if !seen.insert(n.trim().to_lowercase()) {
+            bail!("sync '{}': two parts are called “{}”; give them different names", p.name, n);
+        }
+        Ok(())
+    };
+    check("My Drive", &p.my_drive_name, p.my_drive, false)?;
+    check("Shared drives", &p.shared_drives_name, p.shared_drives, true)?;
+    check("Shared with me", &p.shared_with_me_name, p.shared_with_me, true)?;
+    if p.my_drive && !p.remote.starts_with('/') {
+        bail!("sync '{}': the My Drive cloud path must start with /", p.name);
+    }
+    Ok(())
 }
 
 /// Edit a single key of a `[[sync]]` table in place, preserving comments.

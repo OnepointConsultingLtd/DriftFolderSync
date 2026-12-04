@@ -144,7 +144,8 @@ impl Controller {
                 Ok(())
             }
             Request::SwitchMode { pair, on_demand } => {
-                if !self.pairs.lock().unwrap().contains_key(&pair) {
+                let known = self.pairs.lock().unwrap().keys().any(|n| crate::scopes::belongs_to(n, &pair));
+                if !known {
                     return Response::err(format!("no sync folder named '{pair}'"));
                 }
                 self.switches.lock().unwrap().push((pair, on_demand));
@@ -345,7 +346,7 @@ pub async fn run(no_tray: bool) -> Result<()> {
             _ = ctl.quit.notified() => break,
             _ = sighup.recv() => ctl.reload.notify_one(),
             _ = drives_check.tick() => {
-                if cfg.pairs.iter().any(|p| !matches!(p.scope, crate::config::Scope::Folder | crate::config::Scope::SharedWithMe)) {
+                if cfg.pairs.iter().any(|p| p.normalized().shared_drives) {
                     if let Some(want) = expected_parts(&cfg, &http, &bandwidth).await {
                         let mut have: Vec<String> = running.keys().cloned().collect();
                         have.sort();
@@ -362,9 +363,13 @@ pub async fn run(no_tray: bool) -> Result<()> {
                 stop_pairs(std::mem::take(&mut running), &status).await;
                 let notifier = crate::notify::Notifier::new(true);
                 for (name, on_demand) in jobs {
-                    let Some(pair) = cfg.pair(&name).cloned() else { continue };
+                    // Only a folder's My Drive part can switch; the setting is the folder's.
+                    let Some(target) = cfg.pair(&name).and_then(crate::scopes::switch_target) else {
+                        notifier.send("DriftFolderSync: couldn't switch the folder", &format!("{name} has no My Drive to switch"));
+                        continue;
+                    };
                     let db2 = db.clone();
-                    let r = tokio::task::spawn_blocking(move || crate::modeswitch::switch(&db2, &pair, on_demand)).await;
+                    let r = tokio::task::spawn_blocking(move || crate::modeswitch::switch(&db2, &target, on_demand)).await;
                     match r {
                         Ok(Ok(msg)) => notifier.send("DriftFolderSync: folder switched", &msg),
                         Ok(Err(e)) => notifier.send("DriftFolderSync: couldn't switch the folder", &format!("{name}: {e:#}")),

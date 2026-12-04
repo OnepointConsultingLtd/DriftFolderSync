@@ -228,11 +228,23 @@ enum FolderCmd {
         /// files are downloaded when opened (the local folder must be empty).
         #[arg(long)]
         full_copy: bool,
-        /// What the folder contains: one cloud folder (--remote), every shared
-        /// drive, My Drive and shared drives, or what's shared with you
-        /// (files on demand only).
-        #[arg(long, default_value = "folder", value_parser = ["folder", "shared-drives", "everything", "shared-with-me"])]
-        contains: String,
+        /// What the folder holds, separated by commas: my-drive (in
+        /// --my-drive-name, from the cloud path --remote), shared-drives (one
+        /// subfolder per shared drive, always on demand) and shared-with-me
+        /// (always on demand).
+        #[arg(long, value_delimiter = ',', default_value = "my-drive")]
+        include: Vec<String>,
+        #[arg(long, default_value = "My Drive")]
+        my_drive_name: String,
+        #[arg(long, default_value = "Shared drives")]
+        shared_drives_name: String,
+        #[arg(long, default_value = "Shared with me")]
+        shared_with_me_name: String,
+        /// A single cloud folder mirrored directly into the local folder (the
+        /// layout before folders could hold several parts): uses --remote and
+        /// --shared-drive, and ignores --include.
+        #[arg(long)]
+        direct: bool,
     },
     /// Stop syncing a folder (files are left untouched on both sides).
     Remove { name: String },
@@ -546,7 +558,21 @@ async fn account_cmd(a: AccountCmd) -> Result<()> {
 
 async fn folder_cmd(f: FolderCmd) -> Result<()> {
     match f {
-        FolderCmd::Add { name, account, local, remote, shared_drive, mode, interval, full_copy, contains } => {
+        FolderCmd::Add {
+            name,
+            account,
+            local,
+            remote,
+            shared_drive,
+            mode,
+            interval,
+            full_copy,
+            include,
+            my_drive_name,
+            shared_drives_name,
+            shared_with_me_name,
+            direct,
+        } => {
             let cfg = Config::load()?;
             if cfg.account(&account).is_none() {
                 bail!("no account named '{account}'");
@@ -563,17 +589,24 @@ async fn folder_cmd(f: FolderCmd) -> Result<()> {
             config::parse_interval(&interval)?;
             p.sync_interval = interval;
             p.files_on_demand = !full_copy;
-            p.scope = match contains.as_str() {
-                "shared-drives" => config::Scope::SharedDrives,
-                "everything" => config::Scope::Everything,
-                "shared-with-me" => config::Scope::SharedWithMe,
-                _ => config::Scope::Folder,
-            };
-            if p.files_on_demand && std::fs::read_dir(&local).is_ok_and(|mut d| d.next().is_some()) {
+            if direct {
+                p.scope = config::Scope::Folder;
+            } else {
+                p.scope = config::Scope::Combined;
+                let has = |w: &str| include.iter().any(|x| x.trim() == w);
+                p.my_drive = has("my-drive");
+                p.my_drive_name = my_drive_name.trim().to_string();
+                p.shared_drives = has("shared-drives");
+                p.shared_drives_name = shared_drives_name.trim().to_string();
+                p.shared_with_me = has("shared-with-me");
+                p.shared_with_me_name = shared_with_me_name.trim().to_string();
+                config::validate_combined(&p)?;
+            }
+            if let Some(dir) = p.on_demand_dirs().into_iter().find(|d| std::fs::read_dir(d).is_ok_and(|mut r| r.next().is_some())) {
                 bail!(
                     "{} isn't empty. Files on demand needs an empty folder: choose another, or add it with \
                      --full-copy (and switch it later with `driftfoldersync folder mode {name} on-demand`)",
-                    local.display()
+                    dir.display()
                 );
             }
             config::append_table("sync", &p)?;
@@ -619,7 +652,8 @@ async fn folder_cmd(f: FolderCmd) -> Result<()> {
         }
         FolderCmd::Mode { name, mode, yes } => {
             let cfg = Config::load()?;
-            let pair = cfg.pair(&name).with_context(|| format!("no sync folder named '{name}'"))?.clone();
+            let folder = cfg.pair(&name).with_context(|| format!("no sync folder named '{name}'"))?.clone();
+            let pair = scopes::switch_target(&folder).context("this folder has no My Drive to switch")?;
             let on_demand = mode == "on-demand";
             if pair.files_on_demand == on_demand {
                 println!("'{name}' already uses {}.", if on_demand { "files on demand" } else { "a full copy" });

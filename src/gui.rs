@@ -149,12 +149,16 @@ fn folder_row(p: &SyncPair) -> FolderConfig {
         acknowledge_abuse: p.acknowledge_abuse,
         paused: p.paused,
         on_demand: p.files_on_demand,
-        scope: match p.scope {
+        scope: match p.normalized().scope {
             config::Scope::Folder => 0,
-            config::Scope::SharedDrives => 1,
-            config::Scope::Everything => 2,
-            config::Scope::SharedWithMe => 3,
+            _ => 1,
         },
+        my_drive: p.my_drive,
+        my_drive_name: ss(&p.my_drive_name),
+        shared_drives: p.shared_drives,
+        shared_drives_name: ss(&p.shared_drives_name),
+        shared_with_me: p.shared_with_me,
+        shared_with_me_name: ss(&p.shared_with_me_name),
     }
 }
 
@@ -208,11 +212,22 @@ fn pair_from_row(f: &FolderConfig) -> Result<SyncPair> {
     p.acknowledge_abuse = f.acknowledge_abuse;
     p.paused = f.paused;
     p.files_on_demand = f.on_demand;
-    p.scope = [config::Scope::Folder, config::Scope::SharedDrives, config::Scope::Everything, config::Scope::SharedWithMe]
-        [f.scope.clamp(0, 3) as usize];
-    if p.scope != config::Scope::Folder {
-        p.remote = "/".into();
+    if f.scope == 0 {
+        // A folder from before the layout: its single cloud folder, as before.
+        p.scope = config::Scope::Folder;
+    } else {
+        p.scope = config::Scope::Combined;
         p.shared_drive.clear();
+        p.my_drive = f.my_drive;
+        p.my_drive_name = f.my_drive_name.trim().to_string();
+        p.shared_drives = f.shared_drives;
+        p.shared_drives_name = f.shared_drives_name.trim().to_string();
+        p.shared_with_me = f.shared_with_me;
+        p.shared_with_me_name = f.shared_with_me_name.trim().to_string();
+        if !(p.my_drive || p.shared_drives || p.shared_with_me) {
+            bail!("choose at least one of My Drive, Shared drives and Shared with me");
+        }
+        config::validate_combined(&p)?;
     }
     Ok(p)
 }
@@ -225,6 +240,11 @@ fn new_folder_row(account: &str) -> FolderConfig {
     row.account = ss(account);
     row.local = ss("");
     row.remote = ss("/");
+    row.scope = 1;
+    row.my_drive = true;
+    row.my_drive_name = ss(config::default_my_drive_name());
+    row.shared_drives_name = ss(config::default_shared_drives_name());
+    row.shared_with_me_name = ss(config::default_shared_with_me_name());
     row
 }
 
@@ -899,12 +919,16 @@ fn wire(app: &Rc<App>, ui: &MainWindow) {
                     if Config::load()?.pair(&p.name).is_some() {
                         bail!("there is already a folder called “{}”", p.name);
                     }
-                    if p.files_on_demand && std::fs::read_dir(&p.local).is_ok_and(|mut d| d.next().is_some()) {
+                    // Folders shown on demand must start out empty.
+                    if let Some(dir) = p.on_demand_dirs()
+                        .into_iter()
+                        .find(|d| std::fs::read_dir(d).is_ok_and(|mut r| r.next().is_some()))
+                    {
                         bail!(
-                            "files on demand needs an empty folder on this computer, and {} isn't empty. Choose a new \
-                             or empty folder, or turn Files on demand off to add it as a full copy (you can switch it \
-                             to files on demand afterwards).",
-                            p.local.display()
+                            "{} is shown on demand, so it must be empty, and {} isn't. Choose another name or \
+                             an empty location, or turn Files on demand off for My Drive.",
+                            dir.display(),
+                            dir.display()
                         );
                     }
                     config::append_table("sync", &p)
@@ -1251,7 +1275,11 @@ fn wire(app: &Rc<App>, ui: &MainWindow) {
             let row = a.ui().get_current_folder();
             let Ok(pair) = pair_from_row(&row) else { return };
             let Some(saved) = Config::load().ok().and_then(|c| c.pair(&pair.name).cloned()) else { return };
-            let name = saved.name.clone();
+            let Some(saved) = crate::scopes::switch_target(&saved) else {
+                a.toast("This folder has no My Drive to switch.", true);
+                return;
+            };
+            let name = pair.name.clone(); // the folder; the service finds its My Drive part
             a.toast("Working out what switching involves…", false);
             a.run(
                 async move {
@@ -1768,6 +1796,12 @@ mod snapshot {
                 ui.set_install_open(false);
                 ui.set_toast(ss("Could not start the sync service: the folder /home/simonb/Documents/Some Very Long Folder Name/Nested/Deeper is not accessible: permission denied (os error 13). Check its permissions and try again."));
                 ui.set_toast_error(true);
+            })),
+            ("13-new-folder", Box::new(|ui| {
+                ui.window().set_size(slint::LogicalSize::new(1040.0, 900.0));
+                ui.set_page(1);
+                ui.set_selected_folder(-1);
+                ui.set_current_folder(super::new_folder_row("work"));
             })),
             ("8-tree", Box::new(|ui| {
                 ui.set_page(1);

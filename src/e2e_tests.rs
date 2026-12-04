@@ -927,7 +927,8 @@ async fn shared_drives_get_a_subfolder_each() {
         .await
         .unwrap()
         .into_iter()
-        .filter(|p| p.name.contains(&tag))
+        // Other tests add drives to the same fake Drive: keep ours only.
+        .filter(|p| p.shared_drive == finance || p.shared_drive == sales)
         .collect();
     assert_eq!(parts.len(), 2, "{:?}", parts.iter().map(|p| &p.name).collect::<Vec<_>>());
     let f = parts.iter().find(|p| p.shared_drive == finance).unwrap();
@@ -1083,4 +1084,53 @@ async fn sharing_and_ownership() {
         h.tx.send(Command::Shutdown).unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(10), h.task).await;
     }
+}
+
+#[tokio::test]
+async fn combined_folder_mixes_full_copy_and_on_demand() {
+    use crate::config::Scope;
+    let _ = fake();
+    let n = N.fetch_add(1, Ordering::SeqCst);
+    let tag = format!("mix{n}-{}", std::process::id());
+    let drive_id = {
+        let mut s = fake().state.lock().unwrap();
+        let id = s.add("nowhere", &format!("Team {tag}"), FOLDER_MIME, b"", None);
+        s.drives.push((id.clone(), format!("Team {tag}")));
+        id
+    };
+    crate::secrets::store(&tag, "refresh").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut pair = crate::accounts::new_pair(&tag, &tag, dir.path(), "/documents").unwrap();
+    pair.scope = Scope::Combined;
+    pair.my_drive = true;
+    pair.my_drive_name = "documents".into(); // local name, independent of the cloud path
+    pair.shared_drives = true;
+    pair.shared_drives_name = "Shared drives".into();
+    pair.shared_with_me = true;
+    pair.shared_with_me_name = "Shared with me".into();
+    pair.files_on_demand = false; // My Drive is a full copy
+
+    crate::config::validate_combined(&pair).unwrap();
+    let parts = crate::scopes::expand(&pair, &test_drive_client(&tag)).await.unwrap();
+    let mine = parts.iter().find(|p| p.name.ends_with("documents")).unwrap();
+    assert_eq!(mine.local, dir.path().join("documents"), "local name");
+    assert_eq!(mine.remote, "/documents", "cloud path set separately from the name");
+    assert!(!mine.files_on_demand, "My Drive stays a full copy");
+    let shared = parts.iter().find(|p| p.shared_drive == drive_id).unwrap();
+    assert!(shared.files_on_demand, "shared drives are always on demand");
+    assert_eq!(shared.local, dir.path().join("Shared drives").join(format!("Team {tag}")));
+    let swm = parts.iter().find(|p| p.scope == Scope::SharedWithMe).unwrap();
+    assert!(swm.files_on_demand, "shared with me is always on demand");
+    assert_eq!(swm.local, dir.path().join("Shared with me"));
+
+    // Names must be usable and distinct.
+    pair.shared_with_me_name = "documents".into();
+    assert!(crate::config::validate_combined(&pair).is_err(), "two parts with one name");
+    pair.shared_with_me_name = "a/b".into();
+    assert!(crate::config::validate_combined(&pair).is_err(), "no slashes");
+    pair.shared_with_me_name = "Shared with me".into();
+    pair.my_drive = false;
+    pair.shared_drives = false;
+    pair.shared_with_me = false;
+    assert!(crate::config::validate_combined(&pair).is_err(), "at least one part");
 }

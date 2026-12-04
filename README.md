@@ -258,19 +258,30 @@ happen and anything that has to be done first:
   program that has files open in the folder (or is showing it) so you can
   close it first. If a switch fails halfway, everything is put back.
 
-### What a folder contains
+### What a folder holds
 
-| Choice | The folder on this computer holds |
-|---|---|
-| **My Drive (one folder)** | one cloud folder, from My Drive or a shared drive (the classic choice; paths stay as they are) |
-| **Shared drives only** | one subfolder per shared drive; drives appear and disappear as your access changes |
-| **My Drive and shared drives** | `My Drive/` and `Shared drives/<name>/`, like Google Drive for desktop (plus `Shared with me/` with files on demand) |
-| **Shared with me** | what other people have shared with you; **files on demand only**, so nobody else can make this computer download a lot |
+A folder on this computer can hold any combination of three parts, chosen with
+checkboxes. Each part gets its own subfolder, named as you choose:
 
-Command line: `driftfoldersync folder add … --contains folder|shared-drives|everything|shared-with-me`.
-In "Shared with me", things can't be created at the top level (only other
-people share things there), but you can work inside shared folders you may
-edit.
+| Part | Local folder name | Cloud path | Files on demand |
+|---|---|---|---|
+| **My Drive** | any name (default `My Drive`) | any path in My Drive (default `/`) | optional: a full copy, or on demand |
+| **Shared drives** | any name (default `Shared drives`), with one subfolder per drive | — | always on demand |
+| **Shared with me** | any name (default `Shared with me`) | — | always on demand |
+
+The local name and the cloud path are independent: `My Drive` can be kept as
+the folder name while the cloud path is `/documents`, or the folder can be
+called `documents` and mirror `/documents`. Only My Drive can be a full copy:
+shared drives and "Shared with me" are always on demand, because their owners
+control how much they add. A folder can therefore mix a full copy of My Drive
+with on-demand shared drives.
+
+Command line: `driftfoldersync folder add <name> --account <acct> --local <folder>
+--include my-drive,shared-drives,shared-with-me --my-drive-name documents --remote /documents`.
+Folders from before this layout (one cloud folder mirrored directly) are added
+with `--direct`. In "Shared with me", things can't be created at the top level
+(only other people share things there), but you can work inside shared folders
+you may edit.
 
 ### Your file manager
 
@@ -368,7 +379,7 @@ driftfoldersync pause|resume|sync-now [folder]
 driftfoldersync interval <folder> <realtime|1m|5m|30m|…>
 driftfoldersync confirm-deletes <folder>
 driftfoldersync account add|login|logout [--revoke-everywhere]|list
-driftfoldersync folder add [--full-copy]|remove|list|reset
+driftfoldersync folder add [--full-copy] [--include …]|remove|list|reset
 driftfoldersync folder mode <name> on-demand|full    switch a folder's mode
 driftfoldersync setup export|import <file>   copy accounts and folders to another computer
 driftfoldersync open <file.gdoc>             open a document link in the browser

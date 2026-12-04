@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::config::{Config, Scope};
 use crate::drive::{DriveClient, Permission, SharingInfo};
-use crate::scopes::{MY_DRIVE, SEP, SHARED_DRIVES};
+use crate::scopes::SEP;
 use crate::util::local_to_remote_name;
 
 /// The Drive item behind a local path.
@@ -23,6 +23,18 @@ fn xattr(path: &Path, name: &str) -> Option<String> {
     let mut buf = [0u8; 256];
     let len = unsafe { libc::getxattr(p.as_ptr(), n.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
     (len > 0).then(|| String::from_utf8_lossy(&buf[..len as usize]).into_owned())
+}
+
+/// The path below a part's folder `name` (an empty name means the folder
+/// itself), or None if `rel` isn't inside that folder.
+fn under<'a>(rel: &'a [String], name: &str) -> Option<&'a [String]> {
+    if name.is_empty() {
+        return Some(rel);
+    }
+    match rel.split_first() {
+        Some((first, rest)) if first == name => Some(rest),
+        _ => None,
+    }
 }
 
 /// Which Drive item `path` is, and with which account.
@@ -48,20 +60,27 @@ pub fn resolve_in(cfg: &Config, db: &crate::db::Db, path: &Path) -> Result<Targe
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
-    // Folders covering several drives keep a part per drive.
-    let (part, rest): (String, &[String]) = match pair.scope {
+    // A combined folder keeps each part in its own subfolder, except older
+    // folders whose part has an empty name (it sits directly in the folder).
+    let p = pair.normalized();
+    let (part, rest): (String, &[String]) = match p.scope {
         Scope::Folder | Scope::SharedWithMe => (pair.name.clone(), &rel[..]),
-        Scope::SharedDrives => match rel.split_first() {
-            Some((d, rest)) => (format!("{}{SEP}{}", pair.name, local_to_remote_name(d)), rest),
-            None => bail!("that's the folder holding the shared drives; choose a drive or something in one"),
-        },
-        Scope::Everything => match rel.as_slice() {
-            [first, rest @ ..] if first == MY_DRIVE => (format!("{}{SEP}{MY_DRIVE}", pair.name), rest),
-            [first, d, rest @ ..] if first == SHARED_DRIVES => {
-                (format!("{}{SEP}{}", pair.name, local_to_remote_name(d)), rest)
+        Scope::Combined => {
+            if let Some(rest) = p.my_drive.then(|| under(&rel, &p.my_drive_name)).flatten() {
+                (format!("{}{SEP}{}", pair.name, p.my_drive_name), rest)
+            } else if let Some(rest) = p.shared_drives.then(|| under(&rel, &p.shared_drives_name)).flatten() {
+                match rest.split_first() {
+                    Some((d, rest)) => (format!("{}{SEP}{}", pair.name, local_to_remote_name(d)), rest),
+                    None => bail!("that's the folder holding the shared drives; choose a drive or something in one"),
+                }
+            } else if let Some(rest) = p.shared_with_me.then(|| under(&rel, &p.shared_with_me_name)).flatten() {
+                let label = if p.shared_with_me_name.is_empty() { "Shared with me" } else { &p.shared_with_me_name };
+                (format!("{}{SEP}{label}", pair.name), rest)
+            } else {
+                bail!("choose something inside one of this folder's parts")
             }
-            _ => bail!("choose something inside “My Drive” or a shared drive"),
-        },
+        }
+        _ => bail!("this folder doesn't hold Google Drive items directly"),
     };
     let id = if rest.is_empty() {
         db.get_kv(&part, "root_id")?
