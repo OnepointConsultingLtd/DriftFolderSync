@@ -186,17 +186,32 @@ impl Controller {
     }
 }
 
+/// Start the configured folders (all, or only those named in `only`).
+/// Returns what started and the names of folders that couldn't start yet
+/// (their shared drives couldn't be listed), to be retried.
 async fn start_pairs(
     cfg: &Config,
     http: &reqwest::Client,
     db: &Arc<Db>,
     status: &StatusHub,
     bandwidth: &Bandwidth,
-) -> HashMap<String, Running> {
+    only: Option<&[String]>,
+) -> (HashMap<String, Running>, Vec<String>) {
     let notifier = Notifier::new(cfg.general.notifications);
     let mut clients: HashMap<String, Arc<DriveClient>> = HashMap::new();
     let mut out = HashMap::new();
+    let mut failed = vec![];
+    if only.is_none() {
+        // Everything running has been stopped; anything left is stale
+        // (e.g. an earlier "can't list the shared drives yet").
+        for st in status.snapshot() {
+            status.remove(&st.name);
+        }
+    }
     for configured in &cfg.pairs {
+        if only.is_some_and(|o| !o.contains(&configured.name)) {
+            continue;
+        }
         let Some(acct) = cfg.account(&configured.account) else { continue };
         let drive = clients
             .entry(acct.name.clone())
@@ -217,9 +232,12 @@ async fn start_pairs(
                     s.state = crate::status::State::Error;
                     s.message = format!("Can't list the shared drives yet (will retry): {e:#}");
                 });
+                failed.push(configured.name.clone());
                 continue;
             }
         };
+        // Its parts report for themselves from now on.
+        status.remove(&configured.name);
         for pair in parts {
             let (tx, rx) = mpsc::unbounded_channel();
             let interrupt = Arc::new(Notify::new());
@@ -243,7 +261,13 @@ async fn start_pairs(
             out.insert(pair.name.clone(), Running { tx, interrupt, handle, group });
         }
     }
-    out
+    (out, failed)
+}
+
+/// When to retry folders that couldn't start: soon at first (usually the
+/// keyring just after logging in), then less often, up to every 10 minutes.
+fn retry_delay(attempt: u32) -> Duration {
+    Duration::from_secs((30u64 << attempt.min(5)).min(600))
 }
 
 /// Names of the parts the configured folders would run as now (to notice
@@ -294,7 +318,9 @@ pub async fn run(no_tray: bool) -> Result<()> {
     let status = StatusHub::new();
     let bandwidth = Bandwidth::new(cfg.general.max_upload_kibps, cfg.general.max_download_kibps);
     let mut http = http_client(&cfg)?;
-    let mut running = start_pairs(&cfg, &http, &db, &status, &bandwidth).await;
+    let (mut running, mut failed) = start_pairs(&cfg, &http, &db, &status, &bandwidth, None).await;
+    let mut attempt = 0u32;
+    let mut retry_at = tokio::time::Instant::now() + retry_delay(attempt);
 
     let ctl = Controller {
         pairs: Arc::new(Mutex::new(running.iter().map(|(k, v)| (k.clone(), PairHandle { tx: v.tx.clone(), interrupt: v.interrupt.clone(), group: v.group.clone() })).collect())),
@@ -361,6 +387,15 @@ pub async fn run(no_tray: bool) -> Result<()> {
             _ = sigterm.recv() => break,
             _ = ctl.quit.notified() => break,
             _ = sighup.recv() => ctl.reload.notify_one(),
+            _ = tokio::time::sleep_until(retry_at), if !failed.is_empty() => {
+                info!("retrying {} folder(s) that couldn't start", failed.len());
+                let (more, still) = start_pairs(&cfg, &http, &db, &status, &bandwidth, Some(&failed)).await;
+                running.extend(more);
+                *ctl.pairs.lock().unwrap() = running.iter().map(|(k, v)| (k.clone(), PairHandle { tx: v.tx.clone(), interrupt: v.interrupt.clone(), group: v.group.clone() })).collect();
+                failed = still;
+                attempt += 1;
+                retry_at = tokio::time::Instant::now() + retry_delay(attempt);
+            }
             _ = drives_check.tick() => {
                 if cfg.pairs.iter().any(|p| p.normalized().shared_drives) {
                     if let Some(want) = expected_parts(&cfg, &http, &bandwidth).await {
@@ -396,7 +431,9 @@ pub async fn run(no_tray: bool) -> Result<()> {
                     cfg = new;
                 }
                 http = http_client(&cfg)?;
-                running = start_pairs(&cfg, &http, &db, &status, &bandwidth).await;
+                (running, failed) = start_pairs(&cfg, &http, &db, &status, &bandwidth, None).await;
+                attempt = 0;
+                retry_at = tokio::time::Instant::now() + retry_delay(attempt);
                 *ctl.pairs.lock().unwrap() = running.iter().map(|(k, v)| (k.clone(), PairHandle { tx: v.tx.clone(), interrupt: v.interrupt.clone(), group: v.group.clone() })).collect();
             }
             _ = ctl.reload.notified() => {
@@ -407,7 +444,9 @@ pub async fn run(no_tray: bool) -> Result<()> {
                         cfg = new;
                         bandwidth.update(cfg.general.max_upload_kibps, cfg.general.max_download_kibps).await;
                         http = http_client(&cfg)?;
-                        running = start_pairs(&cfg, &http, &db, &status, &bandwidth).await;
+                        (running, failed) = start_pairs(&cfg, &http, &db, &status, &bandwidth, None).await;
+                        attempt = 0;
+                        retry_at = tokio::time::Instant::now() + retry_delay(attempt);
                         *ctl.pairs.lock().unwrap() =
                             running.iter().map(|(k, v)| (k.clone(), PairHandle { tx: v.tx.clone(), interrupt: v.interrupt.clone(), group: v.group.clone() })).collect();
                     }
@@ -420,4 +459,72 @@ pub async fn run(no_tray: bool) -> Result<()> {
     stop_pairs(running, &status).await;
     let _ = std::fs::remove_file(paths::socket_path());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testsupport::fake;
+
+    #[test]
+    fn retries_soon_then_less_often() {
+        assert_eq!(retry_delay(0), Duration::from_secs(30));
+        assert_eq!(retry_delay(1), Duration::from_secs(60));
+        assert_eq!(retry_delay(9), Duration::from_secs(600));
+    }
+
+    /// A folder whose shared drives can't be listed at start-up (e.g. the
+    /// keyring isn't ready) is reported, retried on its own, and its error
+    /// card goes once it starts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn folder_that_cannot_start_is_retried_and_its_error_cleared() {
+        let _ = fake();
+        let tag = format!("retry-{}", std::process::id());
+        {
+            let mut s = fake().state.lock().unwrap();
+            let id = s.add("nowhere", &format!("Drive {tag}"), crate::drive::FOLDER_MIME, b"", None);
+            s.drives.push((id, format!("Drive {tag}")));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut pair = crate::accounts::new_pair(&tag, &tag, dir.path(), "/").unwrap();
+        pair.scope = crate::config::Scope::SharedDrives;
+        let cfg = Config {
+            accounts: vec![crate::config::Account {
+                name: tag.clone(),
+                email: String::new(),
+                client_id: "x".into(),
+                client_secret: String::new(),
+                requests_per_second: 0.0,
+                request_burst: 1,
+            }],
+            pairs: vec![pair],
+            ..Default::default()
+        };
+        let db = Arc::new(Db::open(&dir.path().join("state.db")).unwrap());
+        let status = StatusHub::new();
+        let bw = Bandwidth::new(0, 0);
+        let http = reqwest::Client::new();
+        let card = |s: &StatusHub| s.snapshot().into_iter().find(|p| p.name == tag);
+
+        // No sign-in yet: nothing starts, the folder shows an error.
+        let (running, failed) = start_pairs(&cfg, &http, &db, &status, &bw, None).await;
+        assert!(running.is_empty());
+        assert_eq!(failed, [tag.clone()]);
+        assert!(card(&status).unwrap().message.contains("Can't list the shared drives yet"));
+
+        // The sign-in turns up: the retry starts it and the error card goes.
+        crate::secrets::store(&tag, "refresh").await.unwrap();
+        let (running, failed) = start_pairs(&cfg, &http, &db, &status, &bw, Some(&failed)).await;
+        assert!(failed.is_empty());
+        assert!(!running.is_empty(), "the fake Drive has shared drives");
+        assert!(card(&status).is_none(), "stale error card cleared");
+        stop_pairs(running, &status).await;
+
+        // A full start clears any other leftover card.
+        status.update("ghost", |s| s.message = "old".into());
+        let (running, _) = start_pairs(&cfg, &http, &db, &status, &bw, None).await;
+        assert!(status.snapshot().iter().all(|p| p.name != "ghost"));
+        stop_pairs(running, &status).await;
+        crate::secrets::delete(&tag).await.unwrap();
+    }
 }
