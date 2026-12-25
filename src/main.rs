@@ -334,6 +334,7 @@ async fn run(cmd: Cmd) -> Result<()> {
             install::ensure_command_link();
             install::ensure_icon();
             install::ensure_file_types();
+            install::repair_menu_entry();
             integration::refresh_if_installed();
             daemon::run(no_tray).await
         }

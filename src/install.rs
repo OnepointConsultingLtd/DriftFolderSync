@@ -120,6 +120,23 @@ pub fn ensure_icon() {
     }
 }
 
+/// Versions up to 0.1.13 wrote a quoted TryExec, which hides the menu entry.
+/// Rewrite such an entry; any other is left as it is.
+pub fn repair_menu_entry() {
+    let Some(me) = paths::appimage() else { return };
+    let path = main_desktop();
+    if me == install_path() && std::fs::read_to_string(&path).is_ok_and(|t| has_quoted_try_exec(&t)) {
+        if std::fs::write(&path, with_exec(DESKTOP_MAIN, &me)).is_ok() {
+            refresh_caches();
+            info!("repaired the menu entry {}", path.display());
+        }
+    }
+}
+
+fn has_quoted_try_exec(entry: &str) -> bool {
+    entry.lines().any(|l| l.starts_with("TryExec=\""))
+}
+
 /// Make the cloud document types (.gdoc, .gslides, …) known to the desktop
 /// and open them with DriftFolderSync, which opens them in the browser.
 /// Installs made by AppImageLauncher never run our own installer, so this
@@ -190,11 +207,18 @@ fn exec_quote(p: &Path) -> String {
     out.replace('%', "%%")
 }
 
+/// Escape a path for a plain string key such as TryExec. Unlike Exec it is
+/// not quoted: quotes would be taken as part of the file name, and the
+/// desktop would hide the entry because no such program exists.
+fn string_value(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "\\\\")
+}
+
 fn with_exec(template: &str, exe: &Path) -> String {
     let mut out = String::new();
     for line in template.lines() {
         if let Some(rest) = line.strip_prefix("Exec=driftfoldersync") {
-            out.push_str(&format!("Exec={}{rest}\nTryExec={}\n", exec_quote(exe), exec_quote(exe)));
+            out.push_str(&format!("Exec={}{rest}\nTryExec={}\n", exec_quote(exe), string_value(exe)));
         } else {
             out.push_str(line);
             out.push('\n');
@@ -243,13 +267,9 @@ pub fn integrate(exe: &Path) -> Result<()> {
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(&path, text)?;
     }
-    let link = bin_link();
-    let ours = std::fs::read_link(&link).is_ok_and(|t| t == exe || t.ends_with("DriftFolderSync.AppImage"));
-    if ours || link.symlink_metadata().is_err() {
-        let _ = std::fs::remove_file(&link);
-        std::fs::create_dir_all(link.parent().unwrap())?;
-        std::os::unix::fs::symlink(exe, &link)?;
-    }
+    // The first run linked the command to the file as downloaded, which
+    // installing has just moved.
+    link_command(&bin_link(), exe);
     // Point an existing login item at the new location.
     if crate::autostart::is_enabled() {
         let _ = crate::autostart::write_entry(exe);
@@ -397,11 +417,14 @@ mod tests {
         let link = d.path().join("bin/driftfoldersync");
         let v1 = d.path().join("DriftFolderSync-v0.1.3_abc.AppImage");
         let v2 = d.path().join("DriftFolderSync-v0.1.4_def.AppImage");
+        let installed = d.path().join("Applications/DriftFolderSync.AppImage");
         assert!(link_command(&link, &v1));
         assert_eq!(std::fs::read_link(&link).unwrap(), v1);
         assert!(!link_command(&link, &v1), "already right");
         assert!(link_command(&link, &v2), "an old DriftFolderSync link is updated");
         assert_eq!(std::fs::read_link(&link).unwrap(), v2);
+        assert!(link_command(&link, &installed), "a dangling link to the download follows the install");
+        assert_eq!(std::fs::read_link(&link).unwrap(), installed);
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink("/usr/bin/something-else", &link).unwrap();
         assert!(!link_command(&link, &v1), "someone else's link is left alone");
@@ -414,7 +437,9 @@ mod tests {
     fn exec_lines_point_at_the_appimage() {
         let t = with_exec(DESKTOP_OPEN, Path::new("/home/a b/Applications/DriftFolderSync.AppImage"));
         assert!(t.contains("Exec=\"/home/a b/Applications/DriftFolderSync.AppImage\" open %f\n"), "{t}");
-        assert!(t.contains("TryExec=\"/home/a b/Applications/DriftFolderSync.AppImage\"\n"));
+        assert!(t.contains("\nTryExec=/home/a b/Applications/DriftFolderSync.AppImage\n"), "TryExec must not be quoted: {t}");
+        assert!(!has_quoted_try_exec(&t));
+        assert!(has_quoted_try_exec("[Desktop Entry]\nTryExec=\"/x/DriftFolderSync.AppImage\"\n"));
         assert_eq!(exec_quote(Path::new("/x/100%")), "\"/x/100%%\"");
     }
 }

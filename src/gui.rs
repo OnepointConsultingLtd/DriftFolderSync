@@ -1680,6 +1680,7 @@ fn startup_checks(app: &Rc<App>) {
     install::ensure_command_link();
     install::ensure_icon();
     install::ensure_file_types();
+    install::repair_menu_entry();
     crate::integration::refresh_if_installed();
     show_integration(&ui);
     let integration = install::integration();
