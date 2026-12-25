@@ -36,6 +36,9 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.15" date="2026-12-25">
+      <description><p>A folder can be switched to files on demand part-way through its first download: pause it, then switch. Importing a set-up file now points out folders that will download everything.</p></description>
+    </release>
     <release version="0.1.14" date="2026-12-25">
       <description><p>Installing the AppImage now adds a menu entry that desktops show, and the driftfoldersync command follows the AppImage to its new location. Menu entries hidden by earlier versions are repaired the next time the app starts.</p></description>
     </release>
