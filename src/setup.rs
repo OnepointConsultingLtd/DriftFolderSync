@@ -264,6 +264,18 @@ pub fn plan(cfg: &Config, text: &str, home: &Path) -> Result<Plan> {
                     p.remote
                 ),
             );
+            // The part that can be a full copy, if the folder has one.
+            if let Some(mine) = crate::scopes::switch_target(&p).filter(|m| !m.files_on_demand) {
+                plan.push(
+                    ItemKind::NeedsAction,
+                    format!(
+                        "Folder '{}' will be a full copy: once resumed, everything in it is downloaded to {}. To download \
+                         files only when they're opened, turn on the folder's Files on demand switch before resuming it.",
+                        p.name,
+                        mine.local.display()
+                    ),
+                );
+            }
             plan.new_pairs.push(p);
             continue;
         };
@@ -430,6 +442,7 @@ local = "/srv/data"
         assert_eq!(plan.new_pairs.len(), 1);
         assert_eq!(plan.new_pairs[0].local, PathBuf::from("/home/bob/Work Drive"));
         assert!(plan.new_pairs[0].paused);
+        assert!(plan.text().contains("! Folder 'Work Drive' will be a full copy"), "{}", plan.text());
         assert_eq!(plan.new_pairs[0].symlinks, crate::config::SymlinkMode::Rclonelink);
         // "Elsewhere" matches the laptop's "Other" folder by local path and
         // is updated (it only differs in name, which stays).
@@ -467,6 +480,29 @@ sync_interval = "5m"
         assert_eq!(p.sync_interval, "1m");
         assert!(!p.files_on_demand, "mode switch is not applied by import");
         assert!(!p.paused, "pausing stays as it was here");
+    }
+
+    #[test]
+    fn only_full_copies_are_pointed_out() {
+        let text = |tweak: fn(&mut SyncPair)| {
+            let mut src = cfg(SRC);
+            src.pairs.truncate(1);
+            tweak(&mut src.pairs[0]);
+            let file = render(&src, true, Path::new("/home/alice")).unwrap();
+            plan(&Config::default(), &file, Path::new("/home/bob")).unwrap().text()
+        };
+        let combined = text(|p| {
+            p.scope = crate::config::Scope::Combined;
+            p.my_drive = true;
+            p.shared_drives = true;
+        });
+        assert!(combined.contains("downloaded to /home/bob/Work Drive/My Drive."), "{combined}");
+        assert!(!text(|p| p.files_on_demand = true).contains("full copy"));
+        let shared_only = text(|p| {
+            p.scope = crate::config::Scope::Combined;
+            p.shared_drives = true;
+        });
+        assert!(!shared_only.contains("full copy"), "shared drives are always on demand: {shared_only}");
     }
 
     #[test]

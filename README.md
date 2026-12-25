@@ -241,7 +241,7 @@ Google Cloud steps:
 Importing again (for example after changing a setting on the first
 computer) updates the accounts and folders that already exist. You see
 every change first, with what it means (for instance, a new OAuth client
-needs signing in again) and confirm before anything is written; switching
+needs signing in again, or a new folder will download everything) and confirm before anything is written; switching
 a folder between files on demand and a full copy is left to the folder's
 own setting.
 
@@ -264,7 +264,8 @@ happen and anything that has to be done first:
 - *Full copy → on demand*: everything already here stays available
   offline (files are moved into the download cache, nothing is
   transferred); free up space afterwards as you like. Files excluded from
-  syncing are moved to "<folder> (kept on this computer)".
+  syncing are moved to "<folder> (kept on this computer)". This also works
+  part-way through the first download: pause the folder, then switch.
 - *On demand → full copy*: shows how much has to be downloaded and checks
   the free space; files already downloaded are moved into place and the
   rest is downloaded by the normal sync, which you can pause.

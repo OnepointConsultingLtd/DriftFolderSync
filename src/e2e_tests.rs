@@ -887,6 +887,75 @@ async fn pause_stops_a_long_sync_at_once() {
     h.task.abort();
 }
 
+/// Pausing part-way through the first download keeps the record of what
+/// arrived, so the folder can be switched to files on demand there and then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_download_can_switch_to_on_demand() {
+    let h = setup(|_| {}).await;
+    {
+        let mut s = fake().state.lock().unwrap();
+        for i in 0..12 {
+            let id = s.add(&h.folder, &format!("f{i}.bin"), "application/octet-stream", b"data", None);
+            s.slow.insert(id, Duration::from_millis(500));
+        }
+    }
+    h.tx.send(Command::SyncNow).unwrap();
+    let have = |h: &H| (0..12).filter(|i| local(h, &format!("f{i}.bin")).exists()).count();
+    eventually("some downloaded", || have(&h) >= 3).await;
+    h.tx.send(Command::Pause(true)).unwrap();
+    h.interrupt.notify_waiters();
+    eventually("paused", || h.status.snapshot().iter().any(|p| p.name == h.name && p.state == State::Paused)).await;
+    let n = have(&h);
+    assert!((3..12).contains(&n), "stopped part-way ({n} of 12)");
+    std::fs::write(local(&h, &format!("{}cut-off", crate::localfs::TMP_PREFIX)), "da").unwrap();
+
+    let db = Db::open(&crate::paths::data_dir().join(format!("{}.db", h.name))).unwrap();
+    assert_eq!(db.load_entries(&h.name).unwrap().len(), n, "every finished download is recorded");
+    h.tx.send(Command::Shutdown).unwrap();
+    let H { dir, name, folder, task, mut pair, .. } = h;
+    let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
+    let p = crate::modeswitch::preview(&db, &pair, true).unwrap();
+    assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+    assert!(p.text.contains(&format!("({n} files,")), "{}", p.text);
+    assert!(!p.text.contains("excluded"), "a cut-off download isn't the user's file: {}", p.text);
+
+    {
+        let _config = crate::testsupport::CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let acct = Account {
+            name: name.clone(),
+            email: String::new(),
+            client_id: "x".into(),
+            client_secret: String::new(),
+            requests_per_second: 0.0,
+            request_burst: 1,
+        };
+        crate::config::append_table("account", &acct).unwrap();
+        crate::config::append_table("sync", &pair).unwrap();
+        crate::modeswitch::switch(&db, &pair, true).unwrap();
+    }
+    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none(), "emptied for mounting");
+    if !fuse_available() {
+        eprintln!("skipping the mount: FUSE is not available here");
+        return;
+    }
+    pair.files_on_demand = true;
+    let h = start_pair(dir, name, folder, pair).await;
+    let states: Vec<String> = (0..12).map(|i| crate::file_state(&local(&h, &format!("f{i}.bin"))).unwrap_or_default()).collect();
+    assert_eq!(states.iter().filter(|s| *s == "local").count(), n, "{states:?}");
+    assert_eq!(states.iter().filter(|s| *s == "cloud").count(), 12 - n, "the rest stays in the cloud: {states:?}");
+    h.task.abort();
+}
+
+/// A folder that was only just added (paused, never synced) can switch too.
+#[test]
+fn never_synced_folder_can_be_previewed() {
+    let dir = tempfile::tempdir().unwrap();
+    let pair = crate::accounts::new_pair("new", "new", &dir.path().join("not-there-yet"), "/").unwrap();
+    let db = Db::open(&dir.path().join("t.db")).unwrap();
+    let p = crate::modeswitch::preview(&db, &pair, true).unwrap();
+    assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+}
+
 fn test_drive_client(name: &str) -> DriveClient {
     let acct = Account {
         name: name.into(),

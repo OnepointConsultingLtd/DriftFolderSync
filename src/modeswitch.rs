@@ -128,7 +128,8 @@ pub fn preview(db: &Db, cfg: &SyncPair, to_on_demand: bool) -> Result<Preview> {
             .count();
         if unsynced > 0 {
             blockers.push(format!(
-                "{unsynced} file(s) have changes that aren't synced yet. Let the folder finish syncing (or resume it), then try again."
+                "{unsynced} file(s) have changes that aren't synced yet. Resume the folder until they are (it needn't finish \
+                 downloading everything), then try again."
             ));
         }
         if !unknown.is_empty() {
@@ -143,7 +144,7 @@ pub fn preview(db: &Db, cfg: &SyncPair, to_on_demand: bool) -> Result<Preview> {
              Afterwards you can free up space on any files or folders (right-click → Free up space).",
             human_bytes(bytes)
         ));
-        let excluded = all_files(&cfg.local)?.iter().filter(|p| !local.contains_key(*p)).count();
+        let excluded = all_files(&cfg.local)?.iter().filter(|p| !local.contains_key(*p) && !is_partial_download(p)).count();
         if excluded > 0 {
             lines.push(format!(
                 "{excluded} file(s) excluded from syncing will be moved to “{}”, so they aren't lost.",
@@ -200,9 +201,18 @@ pub fn preview(db: &Db, cfg: &SyncPair, to_on_demand: bool) -> Result<Preview> {
     Ok(Preview { title: format!("{title}: {}", cfg.name), text: lines.join("\n\n"), blockers })
 }
 
+/// A download that was cut off (by pausing, say): our own temporary file.
+fn is_partial_download(rel: &str) -> bool {
+    rel.rsplit('/').next().is_some_and(|n| n.starts_with(localfs::TMP_PREFIX))
+}
+
 /// Every file and symlink below `root` (relative paths), folders excluded.
+/// Empty if `root` doesn't exist (a folder that has never synced).
 fn all_files(root: &Path) -> Result<Vec<String>> {
     let mut out = vec![];
+    if !root.try_exists().with_context(|| format!("reading {}", root.display()))? {
+        return Ok(out);
+    }
     let mut stack = vec![String::new()];
     while let Some(dir) = stack.pop() {
         let full = if dir.is_empty() { root.to_path_buf() } else { root.join(&dir) };
@@ -300,6 +310,7 @@ fn move_into_cache(db: &Db, cfg: &SyncPair, undo: &mut Undo) -> Result<(u64, u64
     let name = &cfg.name;
     let cache = crate::ondemand::cache_dir(name);
     std::fs::create_dir_all(&cache)?;
+    std::fs::create_dir_all(&cfg.local)?;
     let base = db.load_entries(name)?;
     let (mut moved, mut bytes) = (0u64, 0u64);
     for (path, e) in &base {
@@ -333,7 +344,10 @@ fn move_into_cache(db: &Db, cfg: &SyncPair, undo: &mut Undo) -> Result<(u64, u64
     }
     // Whatever is left (excluded or unsynced) moves next to the folder.
     let kept = kept_dir(&cfg.local);
-    let rest = all_files(&cfg.local)?;
+    let (partial, rest): (Vec<_>, Vec<_>) = all_files(&cfg.local)?.into_iter().partition(|p| is_partial_download(p));
+    for rel in &partial {
+        std::fs::remove_file(cfg.local.join(rel))?;
+    }
     for rel in &rest {
         undo.mv(&cfg.local.join(rel), &kept.join(rel))?;
     }

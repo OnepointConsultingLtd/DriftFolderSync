@@ -1368,7 +1368,7 @@ impl Engine {
                 _ => {}
             }
         }
-        self.env.db.apply(&name, &std::mem::take(&mut ops))?;
+        self.env.db.apply(&name, &ops)?;
 
         // Folder creation, parents first.
         let mut mkdirs: Vec<(&String, &Action)> = plan
@@ -1459,7 +1459,9 @@ impl Engine {
                             self.tree.upsert_at(&out.path, f, kind);
                         }
                         if let Some(e) = o.entry {
-                            ops.push(Op::PutEntry(out.path.clone(), e.clone()));
+                            // Saved at once: pausing drops this pass, and a
+                            // finished file must not look unsynced after that.
+                            self.env.db.apply(&name, &[Op::PutEntry(out.path.clone(), e.clone())])?;
                             self.base.insert(out.path.clone(), e);
                         }
                         if o.redo {
@@ -1476,8 +1478,6 @@ impl Engine {
                     }
                     Err(e) => {
                         if is_fatal(&e) {
-                            drop(stream);
-                            self.env.db.apply(&name, &ops)?;
                             return Err(e);
                         }
                         if api_error(&e).is_some_and(|a| a.is_abuse()) {
@@ -1496,15 +1496,13 @@ impl Engine {
                         }
                     }
                 }
-                if ops.len() >= 500 {
-                    self.env.db.apply(&name, &std::mem::take(&mut ops))?;
+                if self.tree.ops.len() >= 500 {
                     let tops = std::mem::take(&mut self.tree.ops);
                     self.env.db.apply(&name, &tops)?;
                 }
             }
             self.reindex();
         }
-        self.env.db.apply(&name, &std::mem::take(&mut ops))?;
 
         // Deletions, deepest first.
         let mut dels: Vec<(&String, &Action)> = plan
