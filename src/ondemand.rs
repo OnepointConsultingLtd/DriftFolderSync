@@ -71,6 +71,8 @@ const FILE_MANAGERS: &[&str] = &[
     "plasmashell", "kioworker", "krunner", "xdg-desktop-por",
 ];
 const HEAD: u64 = 256 * 1024;
+/// Most memory a folder uses for these first bytes.
+const HEADS_LIMIT: usize = 8 * 1024 * 1024;
 
 /// Processes that crawl every file. `/proc/<pid>/comm` is cut to 15 bytes.
 const INDEXERS: &[&str] = &[
@@ -123,17 +125,17 @@ fn may_download(caller: Caller, f: &DriveFile) -> bool {
 
 // ------------------------------------------------------------------ shared state
 
+#[derive(Default)]
 struct Inodes {
-    by_id: HashMap<String, u64>,
-    by_ino: HashMap<u64, String>,
+    by_id: HashMap<Arc<str>, u64>,
+    by_ino: HashMap<u64, Arc<str>>,
     next: u64,
 }
 
 impl Inodes {
     fn new(root: &str) -> Self {
-        let mut s = Self { by_id: HashMap::new(), by_ino: HashMap::new(), next: ROOT_INO + 1 };
-        s.by_id.insert(root.to_string(), ROOT_INO);
-        s.by_ino.insert(ROOT_INO, root.to_string());
+        let mut s = Self { next: ROOT_INO, ..Default::default() };
+        s.ino(root);
         s
     }
     fn ino(&mut self, id: &str) -> u64 {
@@ -142,18 +144,20 @@ impl Inodes {
         }
         let i = self.next;
         self.next += 1;
-        self.by_id.insert(id.to_string(), i);
-        self.by_ino.insert(i, id.to_string());
+        let id: Arc<str> = id.into();
+        self.by_id.insert(id.clone(), i);
+        self.by_ino.insert(i, id);
         i
     }
     /// `old` now has Drive ID `new` (uploaded, or saved over another file):
     /// the kernel keeps using `old`'s inode for it.
     fn rekey(&mut self, old: &str, new: &str) {
         if let Some(i) = self.by_id.remove(old) {
-            if let Some(j) = self.by_id.insert(new.to_string(), i) {
+            let new: Arc<str> = new.into();
+            if let Some(j) = self.by_id.insert(new.clone(), i) {
                 self.by_ino.remove(&j);
             }
-            self.by_ino.insert(i, new.to_string());
+            self.by_ino.insert(i, new);
         }
     }
 }
@@ -230,7 +234,7 @@ impl Shared {
         }
         let bytes = Arc::new(self.rt.block_on(self.drive.download_head(f, HEAD, self.acknowledge_abuse))?);
         let mut heads = self.heads.lock().unwrap();
-        if heads.len() >= 512 {
+        if heads.values().map(|(_, b)| b.len()).sum::<usize>() + bytes.len() > HEADS_LIMIT {
             heads.clear(); // simple bound; heads are cheap to fetch again
         }
         heads.insert(f.id.clone(), (fp, bytes.clone()));
@@ -284,7 +288,7 @@ impl Shared {
     /// Tell file managers that `f` changed state, so its icon updates.
     /// FUSE folders get no inotify events; KDE listens for KDirNotify.
     fn announce(&self, f: &DriveFile) {
-        let Some(rel) = self.tree.read().unwrap().path_of(&f.id).cloned() else { return };
+        let Some(rel) = self.tree.read().unwrap().path_of(&f.id) else { return };
         let Ok(url) = url::Url::from_file_path(self.local.join(rel)) else { return };
         self.rt.spawn(files_changed(vec![url.to_string()]));
     }
@@ -295,7 +299,7 @@ impl Shared {
     }
 
     fn id_of(&self, ino: INodeNo) -> Option<String> {
-        self.inodes.lock().unwrap().by_ino.get(&ino.0).cloned()
+        self.inodes.lock().unwrap().by_ino.get(&ino.0).map(|id| id.to_string())
     }
 
     fn time(ns: i64) -> SystemTime {
@@ -314,9 +318,8 @@ impl Shared {
         if key == tree.root {
             return Some(Node::Root);
         }
-        let f = tree.get(key)?;
-        let (_, kind) = tree.path_of(key).and_then(|p| tree.by_path(p))?;
-        Some(Node::Remote(f.clone(), kind))
+        let kind = tree.kind_of(key)?;
+        Some(Node::Remote(tree.get(key)?, kind))
     }
 
     fn node_of(&self, ino: INodeNo) -> Result<(String, Node), Errno> {
@@ -330,8 +333,10 @@ impl Shared {
         if id == tree.root {
             return Some(String::new());
         }
-        let p = tree.path_of(id)?;
-        matches!(tree.by_path(p), Some((_, Kind::Dir))).then(|| p.clone())
+        if tree.kind_of(id)? != Kind::Dir {
+            return None;
+        }
+        tree.path_of(id)
     }
 
     fn join(base: &str, name: &str) -> String {
@@ -349,17 +354,18 @@ impl Shared {
         }
         let tree = self.tree.read().unwrap();
         let rel = Self::join(&Self::folder_rel(&tree, parent)?, name);
-        tree.by_path(&rel).map(|(f, _)| f.id.clone())
+        tree.id_at(&rel).map(|(id, _)| id.to_string())
     }
 
     fn is_folder(&self, key: &str) -> bool {
-        Self::folder_rel(&self.tree.read().unwrap(), key).is_some()
+        let tree = self.tree.read().unwrap();
+        key == tree.root || tree.kind_of(key) == Some(Kind::Dir)
     }
 
     /// True if folder `id` has nothing in it at all (including items not
     /// shown here, such as unsupported documents).
     fn folder_empty(&self, id: &str) -> bool {
-        self.tree.read().unwrap().descendants(id).is_empty() && !self.edits.lock().unwrap().new.values().any(|n| n.parent == id)
+        self.tree.read().unwrap().is_empty_folder(id) && !self.edits.lock().unwrap().new.values().any(|n| n.parent == id)
     }
 
     /// Would a new file called `name` in `parent` be excluded from syncing?
@@ -486,15 +492,15 @@ pub fn free_up(paths: &[PathBuf]) -> Result<(usize, u64)> {
             let mut v = vec![];
             let mut add = |rel: &str| {
                 if let Some((f, Kind::File | Kind::Symlink)) = tree.by_path(rel) {
-                    v.push(f.clone());
+                    v.push(f);
                 }
             };
-            if rel.is_empty() || matches!(tree.by_path(&rel), Some((_, Kind::Dir))) {
-                for r in tree.paths_under(&rel).cloned().collect::<Vec<_>>() {
+            if rel.is_empty() || tree.kind_at(&rel) == Some(Kind::Dir) {
+                for r in tree.paths_under(&rel) {
                     add(&r);
                 }
                 if rel.is_empty() {
-                    for r in tree.paths().cloned().collect::<Vec<_>>() {
+                    for r in tree.paths() {
                         add(&r);
                     }
                 }
@@ -1222,22 +1228,22 @@ async fn apply_changes(shared: &Shared, env: &Env, drive_id: Option<&str>, token
             }
             match ch.file {
                 Some(mut f) if !ch.removed && !f.trashed => {
-                    if shared.swm && tree.get(&id).is_some_and(|o| o.parents.iter().any(|p| p == SHARED_WITH_ME_ROOT)) {
+                    if shared.swm && tree.has_parent(&id, SHARED_WITH_ME_ROOT) {
                         f.parents = vec![SHARED_WITH_ME_ROOT.into()];
                     }
                     if f.parents.iter().any(|p| tree.contains(p)) {
-                        if f.is_folder() && tree.get(&id).is_none() {
+                        if f.is_folder() && !tree.contains(&id) {
                             new_folders.push(id.clone());
                         }
                         tree.upsert(f);
-                    } else if tree.get(&id).is_some() {
+                    } else if tree.contains(&id) {
                         tree.remove(&id);
                     } else {
                         pending.push(f);
                     }
                 }
                 _ => {
-                    if tree.get(&id).is_some() {
+                    if tree.contains(&id) {
                         tree.remove(&id);
                     }
                 }
@@ -1260,7 +1266,7 @@ async fn apply_changes(shared: &Shared, env: &Env, drive_id: Option<&str>, token
         }
     }
     for folder in new_folders {
-        let files = env.drive.list_tree(&folder, drive_id, |_| {}).await?;
+        let files = env.drive.list_tree(&folder, drive_id).await?;
         let mut tree = shared.tree.write().unwrap();
         for f in files {
             tree.upsert(f);
@@ -1273,7 +1279,9 @@ async fn apply_changes(shared: &Shared, env: &Env, drive_id: Option<&str>, token
     // Keep the saved listing current, so the next start is instant.
     let ops = std::mem::take(&mut tree.ops);
     env.db.apply(&env.cfg.name, &ops)?;
-    tree.reindex(&HashMap::new());
+    tree.reindex();
+    drop(tree);
+    crate::util::release_memory();
     Ok((new_token, true))
 }
 
@@ -1286,19 +1294,18 @@ fn remember_owners(env: &Env, files: &[DriveFile]) {
 }
 
 /// Everything in "Shared with me": the shared items (at the virtual top
-/// folder) and the contents of shared folders.
-async fn shared_with_me(env: &Env) -> Result<Vec<DriveFile>> {
-    let mut out = vec![];
+/// folder) and the contents of shared folders, a page at a time.
+async fn shared_with_me(env: &Env, mut on_page: impl FnMut(Vec<DriveFile>) -> Result<()>) -> Result<()> {
     let tops = env.drive.list_shared_with_me().await?;
     remember_owners(env, &tops);
     for mut top in tops {
         if top.is_folder() {
-            out.extend(env.drive.list_tree(&top.id, None, |_| {}).await?);
+            env.drive.list_tree_pages(&top.id, None, &mut on_page).await?;
         }
         top.parents = vec![SHARED_WITH_ME_ROOT.into()];
-        out.push(top);
+        on_page(vec![top])?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Notice items newly shared with you, and ones no longer shared. (The
@@ -1310,13 +1317,13 @@ async fn refresh_shared_with_me(shared: &Shared, env: &Env) -> Result<()> {
     let (gone, new): (Vec<String>, Vec<DriveFile>) = {
         let tree = shared.tree.read().unwrap();
         let gone = tree.children(SHARED_WITH_ME_ROOT).into_iter().map(|(_, id, _)| id).filter(|id| !now.contains(id)).collect();
-        let new = tops.into_iter().filter(|f| tree.get(&f.id).is_none()).collect();
+        let new = tops.into_iter().filter(|f| !tree.contains(&f.id)).collect();
         (gone, new)
     };
     let mut add = vec![];
     for mut f in new {
         if f.is_folder() {
-            add.extend(env.drive.list_tree(&f.id, None, |_| {}).await?);
+            add.extend(env.drive.list_tree(&f.id, None).await?);
         }
         f.parents = vec![SHARED_WITH_ME_ROOT.into()];
         add.push(f);
@@ -1338,23 +1345,24 @@ async fn full_listing(env: &Env, root: &str, drive_id: Option<&str>) -> Result<(
     // Take the change token before listing so nothing is missed.
     let token = env.drive.start_page_token(drive_id).await?;
     env.status.update(name, |s| s.message = "Listing cloud files…".into());
-    let status = env.status.clone();
-    let n2 = name.clone();
-    let files = if root == SHARED_WITH_ME_ROOT {
-        shared_with_me(env).await?
-    } else {
-        env.drive
-            .list_tree(root, drive_id, |n| status.update(&n2, |s| s.message = format!("Listing cloud files… {n}")))
-            .await?
-    };
     env.db.clear_remote(name)?;
-    let ops: Vec<crate::db::Op> = files.iter().cloned().map(crate::db::Op::PutRemote).collect();
-    env.db.apply(name, &ops)?;
+    let mut tree = RemoteTree::new(root.to_string(), mapping(&env.cfg));
+    let mut n = 0;
+    let on_page = |files: Vec<DriveFile>| {
+        env.db.put_remote(name, &files)?;
+        n += files.len();
+        tree.load(files);
+        env.status.update(name, |s| s.message = format!("Listing cloud files… {n}"));
+        Ok(())
+    };
+    if root == SHARED_WITH_ME_ROOT {
+        shared_with_me(env, on_page).await?;
+    } else {
+        env.drive.list_tree_pages(root, drive_id, on_page).await?;
+    }
     env.db.set_kv(name, "page_token", &token)?;
     env.db.set_kv(name, "listing_root", root)?;
-    let mut tree = RemoteTree::new(root.to_string(), mapping(&env.cfg));
-    tree.load(files);
-    tree.reindex(&HashMap::new());
+    tree.reindex();
     Ok((tree, token))
 }
 
@@ -1516,11 +1524,14 @@ async fn start(env: &Arc<Env>) -> Result<Started> {
     // the first time.
     let saved = match (env.db.get_kv(&name, "page_token")?, env.db.get_kv(&name, "listing_root")?) {
         (Some(t), Some(r)) if r == root => {
-            let files = env.db.load_remote(&name)?;
-            (!files.is_empty()).then(|| {
-                let mut tree = RemoteTree::new(root.clone(), mapping(cfg));
-                tree.load(files);
-                tree.reindex(&HashMap::new());
+            let mut tree = RemoteTree::new(root.clone(), mapping(cfg));
+            let mut any = false;
+            env.db.each_remote(&name, |f| {
+                any = true;
+                tree.load([f]);
+            })?;
+            any.then(|| {
+                tree.reindex();
                 (tree, t)
             })
         }
@@ -1533,6 +1544,7 @@ async fn start(env: &Arc<Env>) -> Result<Started> {
         }
         None => full_listing(env, &root, drive_id.as_deref()).await?,
     };
+    crate::util::release_memory();
 
     let (upload_tx, upload_rx) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared {

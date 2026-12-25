@@ -331,27 +331,25 @@ impl Engine {
                 s.state = State::Syncing;
                 s.message = "Listing cloud files…".into();
             });
-            let status = env.status.clone();
-            let n2 = name.clone();
-            let files = drive
-                .list_tree(&root_id, drive_id.as_deref(), |n| {
-                    status.update(&n2, |s| s.message = format!("Listing cloud files… {n}"));
+            env.db.clear_remote(&name)?;
+            let mut n = 0;
+            drive
+                .list_tree_pages(&root_id, drive_id.as_deref(), |files| {
+                    env.db.put_remote(&name, &files)?;
+                    n += files.len();
+                    tree.load(files);
+                    env.status.update(&name, |s| s.message = format!("Listing cloud files… {n}"));
+                    Ok(())
                 })
                 .await?;
-            info!(pair = %name, "listed {} cloud items", files.len());
-            for f in files {
-                tree.upsert(f);
-            }
-            let ops = std::mem::take(&mut tree.ops);
-            env.db.apply(&name, &ops)?;
+            info!(pair = %name, "listed {n} cloud items");
             env.db.set_kv(&name, "page_token", &token)?;
         } else {
-            tree.load(env.db.load_remote(&name)?);
+            env.db.each_remote(&name, |f| tree.load([f]))?;
             full_pending = true;
         }
-        let prefer: HashMap<String, String> =
-            base.iter().map(|(p, e)| (p.clone(), e.remote_id.clone())).collect();
-        tree.reindex(&prefer);
+        tree.reindex_preferring(|p, id| base.get(p).is_some_and(|e| e.remote_id == id));
+        util::release_memory();
 
         Ok(Self {
             root: cfg.local.clone(),
@@ -504,6 +502,7 @@ impl Engine {
             flush_at = None;
             first_event_at = None;
 
+            let full = self.full_pending;
             let interrupt = self.env.interrupt.clone();
             let outcome = tokio::select! {
                 r = self.cycle(poll_remote) => Some(r),
@@ -528,6 +527,9 @@ impl Engine {
                         flush_at = Some(Instant::now() + settle.max(Duration::from_secs(2)));
                     }
                     self.set_idle_state();
+                    if full {
+                        util::release_memory(); // comparing everything needs a lot
+                    }
                 }
                 Err(e) => {
                     let (state, wait) = classify(&e, failures);
@@ -603,25 +605,25 @@ impl Engine {
                 continue;
             }
             if let Some(p) = self.tree.path_of(&id) {
-                self.remote_trees.insert(p.clone());
+                self.remote_trees.insert(p);
             }
             match ch.file {
                 Some(f) if !ch.removed && !f.trashed => {
                     if f.parents.iter().any(|p| self.tree.contains(p)) {
-                        let known = self.tree.get(&id).is_some();
+                        let known = self.tree.contains(&id);
                         if f.is_folder() && !known {
                             new_folders.push(id.clone());
                         }
                         self.tree.upsert(f);
                         touched.push(id);
-                    } else if self.tree.get(&id).is_some() {
+                    } else if self.tree.contains(&id) {
                         self.tree.remove(&id); // moved out of the synced folder
                     } else {
                         pending.push(f);
                     }
                 }
                 _ => {
-                    if self.tree.get(&id).is_some() {
+                    if self.tree.contains(&id) {
                         self.tree.remove(&id);
                     }
                 }
@@ -650,7 +652,7 @@ impl Engine {
         // Folders moved in from elsewhere: fetch their contents.
         for chunk in new_folders.chunks(40) {
             for root in chunk {
-                let files = self.env.drive.list_tree(root, self.drive_id.as_deref(), |_| {}).await?;
+                let files = self.env.drive.list_tree(root, self.drive_id.as_deref()).await?;
                 for f in files {
                     touched.push(f.id.clone());
                     self.tree.upsert(f);
@@ -660,10 +662,10 @@ impl Engine {
         self.reindex();
         for id in touched {
             if let Some(p) = self.tree.path_of(&id) {
-                if self.tree.by_path(p).is_some_and(|(_, k)| k == Kind::Dir) {
-                    self.remote_trees.insert(p.clone());
+                if self.tree.kind_at(&p) == Some(Kind::Dir) {
+                    self.remote_trees.insert(p);
                 } else {
-                    self.remote_dirty.insert(p.clone());
+                    self.remote_dirty.insert(p);
                 }
             }
         }
@@ -674,12 +676,8 @@ impl Engine {
     }
 
     fn reindex(&mut self) {
-        if !self.tree.is_stale() {
-            return;
-        }
-        let prefer: HashMap<String, String> =
-            self.base.iter().map(|(p, e)| (p.clone(), e.remote_id.clone())).collect();
-        self.tree.reindex(&prefer);
+        let base = &self.base;
+        self.tree.reindex_preferring(|p, id| base.get(p).is_some_and(|e| e.remote_id == id));
     }
 
     /// One reconciliation pass. Returns true if work was deferred.
@@ -733,7 +731,7 @@ impl Engine {
             for (k, v) in scanned {
                 local.insert(k, Some(v));
             }
-            cands.extend(self.tree.paths().cloned());
+            cands.extend(self.tree.paths());
             cands.extend(self.base.keys().cloned());
             self.local_dirty.clear();
             self.local_trees.clear();
@@ -796,7 +794,7 @@ impl Engine {
         // Filtering (selective sync, excludes).
         cands.retain(|p| {
             let is_dir = local.get(p).and_then(|l| l.as_ref()).is_some_and(|l| l.kind == Kind::Dir)
-                || self.tree.by_path(p).is_some_and(|(_, k)| k == Kind::Dir)
+                || self.tree.kind_at(p) == Some(Kind::Dir)
                 || self.base.get(p).is_some_and(|b| b.kind == Kind::Dir);
             !self.filter.excluded(p, is_dir) && !self.skip.contains(p)
         });
@@ -854,7 +852,7 @@ impl Engine {
         let mut touch: Vec<Op> = Vec::new();
         for p in &cands {
             let l = local.get(p).cloned().flatten();
-            let r = self.tree.by_path(p).map(|(f, k)| (f.clone(), k));
+            let r = self.tree.by_path(p);
             let b = self.base.get(p).cloned();
 
             if b.is_none() && r.is_none() && self.tree.is_shadow(p) {
@@ -1008,7 +1006,7 @@ impl Engine {
         unknown: &mut Vec<String>,
     ) -> Result<()> {
         cands.extend(range_under(&self.base, t).map(|(k, _)| k.clone()));
-        cands.extend(self.tree.paths_under(t).cloned());
+        cands.extend(self.tree.paths_under(t));
         let root = self.root.clone();
         let filter = self.filter.clone();
         let symlinks = self.env.cfg.symlinks;
@@ -1099,7 +1097,7 @@ impl Engine {
         // whose old path no longer exists locally.
         let new_local: Vec<(String, LocalInfo)> = cands
             .iter()
-            .filter(|p| !self.base.contains_key(*p) && self.tree.by_path(p).is_none())
+            .filter(|p| !self.base.contains_key(*p) && self.tree.id_at(p).is_none())
             .filter_map(|p| local.get(p).cloned().flatten().map(|l| (p.clone(), l)))
             .collect();
         let mut by_inode: Option<HashMap<u64, String>> = None;
@@ -1139,7 +1137,7 @@ impl Engine {
                 }
                 // Remote must still be what we last synced.
                 match self.tree.by_path(old) {
-                    Some((f, k)) if f.id == b.remote_id && tree::remote_fp(f, k) == b.remote_fp => {}
+                    Some((f, k)) if f.id == b.remote_id && tree::remote_fp(&f, k) == b.remote_fp => {}
                     _ => continue,
                 }
                 renames.push((old.clone(), p.clone(), true));
@@ -1159,7 +1157,7 @@ impl Engine {
                 self.base.iter().map(|(p, e)| (e.remote_id.clone(), p.clone())).collect()
             });
             let Some(old) = map.get(&f.id) else { continue };
-            if old == p || self.tree.by_path(old).is_some_and(|(g, _)| g.id == f.id) || under(p, old) {
+            if old == p || self.tree.id_at(old).is_some_and(|(id, _)| id == f.id) || under(p, old) {
                 continue;
             }
             let b = &self.base[old];
@@ -1215,7 +1213,7 @@ impl Engine {
 
     async fn rename_remote(&mut self, old: &str, new: &str) -> Result<()> {
         let b = self.base.get(old).ok_or_else(|| anyhow!("no base"))?;
-        let f = self.tree.get(&b.remote_id).ok_or_else(|| anyhow!("remote item vanished"))?.clone();
+        let f = self.tree.get(&b.remote_id).ok_or_else(|| anyhow!("remote item vanished"))?;
         let new_parent = self
             .tree
             .folder_id(parent_of(new))
@@ -1281,7 +1279,7 @@ impl Engine {
                 }
             }
             if let Some((f, k)) = self.tree.by_path(&p) {
-                e.remote_fp = tree::remote_fp(f, k);
+                e.remote_fp = tree::remote_fp(&f, k);
             }
             ops.push(Op::PutEntry(p.clone(), e.clone()));
             self.base.insert(p, e);
@@ -1359,7 +1357,7 @@ impl Engine {
                             mtime_ns: l.mtime_ns,
                             inode: l.inode,
                             md5,
-                            remote_fp: tree::remote_fp(f, k),
+                            remote_fp: tree::remote_fp(&f, k),
                         };
                         ops.push(Op::PutEntry(p.clone(), e.clone()));
                         self.base.insert(p.clone(), e);
@@ -1420,11 +1418,11 @@ impl Engine {
                         more = true;
                         continue;
                     };
-                    let existing = self.tree.by_path(p).map(|(f, k)| (f.clone(), k));
+                    let existing = self.tree.by_path(p);
                     jobs.push(Job::Upload { path: p.clone(), local: l, parent, existing, md5: hashes.get(p).cloned() });
                 }
                 Action::Download => {
-                    let Some((f, k)) = self.tree.by_path(p).map(|(f, k)| (f.clone(), k)) else { continue };
+                    let Some((f, k)) = self.tree.by_path(p) else { continue };
                     if k == Kind::File && self.filter.too_big(f.size_u64()) {
                         continue;
                     }
@@ -1544,7 +1542,7 @@ impl Engine {
             .folder_id(parent_of(p))
             .ok_or_else(|| anyhow!("parent folder missing in cloud"))?;
         let f = match self.tree.by_path(p) {
-            Some((f, Kind::Dir)) => f.clone(),
+            Some((f, Kind::Dir)) => f,
             _ => {
                 let f = self.env.drive.create_folder(&util::local_to_remote_name(file_name(p)), &parent).await?;
                 self.env.status.activity(self.name(), format!("Created folder in cloud: {p}"));
@@ -1654,7 +1652,7 @@ impl Engine {
     /// Returns true if follow-up work was queued.
     async fn conflict(&mut self, p: &str, l: Option<LocalInfo>) -> Result<bool> {
         let Some(l) = l else { return Ok(false) };
-        let Some((f, rk)) = self.tree.by_path(p).map(|(f, k)| (f.clone(), k)) else { return Ok(false) };
+        let Some((f, rk)) = self.tree.by_path(p) else { return Ok(false) };
         let mut policy = self.env.cfg.conflict_policy;
         if l.kind == Kind::Dir || rk == Kind::Dir || l.kind != rk || rk == Kind::Export {
             policy = ConflictPolicy::KeepBoth;

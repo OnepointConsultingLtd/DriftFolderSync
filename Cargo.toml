@@ -27,6 +27,7 @@ ksni = { version = "0.3", default-features = false, features = ["tokio"] }
 notify-rust = { version = "4", default-features = false, features = ["z"] }
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "file_chooser", "open_uri", "background"] }
 globset = "0.4"
+hashbrown = "0.17"
 md-5 = "0.11"
 sha2 = "0.11"
 base64 = "0.23"

@@ -74,6 +74,24 @@ pub fn ns_to_rfc3339(ns: i64) -> String {
     dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// Return freed memory to the system. The allocator otherwise keeps what a
+/// large listing needed for a moment.
+pub fn release_memory() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+/// Let threads share a few memory pools. By default each of our many (idle)
+/// threads may get its own, and each keeps some unused memory.
+pub fn limit_memory_pools() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 4);
+    }
+}
+
 /// "report.docx" -> "report (conflicted copy host 2026-11-27 1015).docx"
 pub fn conflict_name(name: &str, host: &str) -> String {
     let stamp = chrono::Local::now().format("%Y-%m-%d %H%M%S");

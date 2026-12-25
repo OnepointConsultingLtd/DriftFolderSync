@@ -127,17 +127,38 @@ impl Db {
         })
     }
 
-    pub fn load_remote(&self, pair: &str) -> Result<Vec<DriveFile>> {
+    /// Read a pair's saved cloud listing, one item at a time.
+    pub fn each_remote(&self, pair: &str, mut each: impl FnMut(DriveFile)) -> Result<()> {
         let c = self.conn.lock().unwrap();
         let mut st = c.prepare("SELECT json FROM remote WHERE pair = ?1")?;
-        let rows = st.query_map(params![pair], |r| r.get::<_, String>(0))?;
-        let mut v = Vec::new();
-        for r in rows {
-            if let Ok(f) = serde_json::from_str(&r?) {
-                v.push(f);
+        let mut rows = st.query(params![pair])?;
+        while let Some(r) = rows.next()? {
+            if let Ok(f) = serde_json::from_str(r.get_ref(0)?.as_str()?) {
+                each(f);
             }
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn load_remote(&self, pair: &str) -> Result<Vec<DriveFile>> {
+        let mut v = Vec::new();
+        self.each_remote(pair, |f| v.push(f))?;
         Ok(v)
+    }
+
+    /// Add part of a cloud listing to the saved one.
+    pub fn put_remote(&self, pair: &str, files: &[DriveFile]) -> Result<()> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        {
+            let mut put = tx.prepare_cached("INSERT OR REPLACE INTO remote (pair, id, json) VALUES (?1, ?2, ?3)")?;
+            for f in files {
+                put.execute(params![pair, f.id, serde_json::to_string(f)?])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn get_kv(&self, pair: &str, key: &str) -> Result<Option<String>> {
@@ -207,10 +228,14 @@ impl Db {
         Ok(())
     }
 
-    /// Forget a pair's saved cloud listing.
+    /// Forget a pair's saved cloud listing, and that it was complete: a new
+    /// one that is cut short must not be taken for the whole.
     pub fn clear_remote(&self, pair: &str) -> Result<()> {
-        let c = self.conn.lock().unwrap();
-        c.execute("DELETE FROM remote WHERE pair = ?1", params![pair])?;
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM kv WHERE pair = ?1 AND key IN ('page_token', 'listing_root')", params![pair])?;
+        tx.execute("DELETE FROM remote WHERE pair = ?1", params![pair])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -256,5 +281,23 @@ mod tests {
         assert!(db.load_entries("p").unwrap().is_empty());
         db.set_kv("p", "k", "v").unwrap();
         assert_eq!(db.get_kv("p", "k").unwrap().as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn an_unfinished_listing_is_not_taken_for_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("s.db")).unwrap();
+        let f = |id: &str| DriveFile { id: id.into(), ..Default::default() };
+        db.put_remote("p", &[f("old")]).unwrap();
+        db.set_kv("p", "page_token", "1").unwrap();
+        db.set_kv("p", "listing_root", "r").unwrap();
+        db.set_kv("p", "root_id", "r").unwrap();
+        // A new listing starts, and only its first page arrives.
+        db.clear_remote("p").unwrap();
+        db.put_remote("p", &[f("new")]).unwrap();
+        assert_eq!(db.load_remote("p").unwrap(), [f("new")]);
+        assert_eq!(db.get_kv("p", "page_token").unwrap(), None);
+        assert_eq!(db.get_kv("p", "listing_root").unwrap(), None);
+        assert_eq!(db.get_kv("p", "root_id").unwrap().as_deref(), Some("r"), "still the same folder");
     }
 }

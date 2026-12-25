@@ -197,12 +197,12 @@ impl Shared {
     pub(super) fn remember(&self, mut f: DriveFile) {
         let mut t = self.tree.write().unwrap();
         // Shared items keep their place at the top of "Shared with me".
-        if self.swm && t.get(&f.id).is_some_and(|o| o.parents.iter().any(|p| p == super::SHARED_WITH_ME_ROOT)) {
+        if self.swm && t.has_parent(&f.id, super::SHARED_WITH_ME_ROOT) {
             f.parents = vec![super::SHARED_WITH_ME_ROOT.into()];
         }
         t.upsert(f);
         let ops = std::mem::take(&mut t.ops);
-        t.reindex(&HashMap::new());
+        t.reindex();
         drop(t);
         let _ = self.db.apply(&self.name, &ops);
     }
@@ -211,7 +211,7 @@ impl Shared {
         let mut t = self.tree.write().unwrap();
         t.remove(id);
         let ops = std::mem::take(&mut t.ops);
-        t.reindex(&HashMap::new());
+        t.reindex();
         drop(t);
         let _ = self.db.apply(&self.name, &ops);
         let _ = std::fs::remove_file(self.cache_file(id));

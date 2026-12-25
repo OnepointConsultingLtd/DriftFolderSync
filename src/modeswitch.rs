@@ -101,8 +101,8 @@ fn pending_uploads(pair: &str) -> usize {
 fn saved_tree(db: &Db, cfg: &SyncPair, mapping: Mapping) -> Result<RemoteTree> {
     let root = db.get_kv(&cfg.name, "root_id")?.context("this folder hasn't been synced yet")?;
     let mut t = RemoteTree::new(root, mapping);
-    t.load(db.load_remote(&cfg.name)?);
-    t.reindex(&HashMap::new());
+    db.each_remote(&cfg.name, |f| t.load([f]))?;
+    t.reindex();
     Ok(t)
 }
 
@@ -164,9 +164,9 @@ pub fn preview(db: &Db, cfg: &SyncPair, to_on_demand: bool) -> Result<Preview> {
         let cache = crate::ondemand::cache_dir(&cfg.name);
         let (mut have, mut need, mut n_need) = (0u64, 0u64, 0u64);
         for p in t.paths() {
-            if let Some((f, Kind::File | Kind::Symlink)) = t.by_path(p) {
+            if let Some((f, Kind::File | Kind::Symlink)) = t.by_path(&p) {
                 let fp = std::fs::read_to_string(cache.join(format!("{}.fp", f.id))).unwrap_or_default();
-                if fp == tree::remote_fp(f, Kind::File) && cache.join(&f.id).exists() {
+                if fp == tree::remote_fp(&f, Kind::File) && cache.join(&f.id).exists() {
                     have += f.size_u64();
                 } else {
                     need += f.size_u64();
@@ -425,7 +425,7 @@ fn place_cached_files(cfg: &SyncPair, t: &RemoteTree, undo: &mut Undo) -> Result
     let cache = crate::ondemand::cache_dir(&cfg.name);
     let mut placed = 0u64;
     for p in t.paths() {
-        let Some((f, kind)) = t.by_path(p) else { continue };
+        let Some((f, kind)) = t.by_path(&p) else { continue };
         let dst = cfg.local.join(p);
         match kind {
             Kind::Dir => {
@@ -434,7 +434,7 @@ fn place_cached_files(cfg: &SyncPair, t: &RemoteTree, undo: &mut Undo) -> Result
             Kind::File | Kind::Symlink => {
                 let fp = std::fs::read_to_string(cache.join(format!("{}.fp", f.id))).unwrap_or_default();
                 let src = cache.join(&f.id);
-                if fp != tree::remote_fp(f, Kind::File) || !src.exists() {
+                if fp != tree::remote_fp(&f, Kind::File) || !src.exists() {
                     continue; // downloaded by the normal sync
                 }
                 if kind == Kind::Symlink {

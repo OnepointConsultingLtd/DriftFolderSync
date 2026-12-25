@@ -76,12 +76,14 @@ pub struct DriveFile {
     pub owners: Vec<Person>,
 }
 
+/// Google's own document types, which have no file content.
+pub fn is_native_doc(mime: &str) -> bool {
+    mime.starts_with("application/vnd.google-apps.") && mime != FOLDER_MIME
+}
+
 impl DriveFile {
     pub fn is_folder(&self) -> bool {
         self.mime_type == FOLDER_MIME
-    }
-    pub fn is_native_doc(&self) -> bool {
-        self.mime_type.starts_with("application/vnd.google-apps.") && !self.is_folder()
     }
     pub fn size_u64(&self) -> u64 {
         self.size.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0)
@@ -580,13 +582,24 @@ impl DriveClient {
     /// List all non-trashed descendants of `root` (breadth first, batching
     /// up to 40 parents per query to minimise API calls — like rclone's
     /// --fast-list).
-    pub async fn list_tree(
+    pub async fn list_tree(&self, root: &str, drive_id: Option<&str>) -> Result<Vec<DriveFile>> {
+        let mut out = Vec::new();
+        self.list_tree_pages(root, drive_id, |files| {
+            out.extend(files);
+            Ok(())
+        })
+        .await?;
+        Ok(out)
+    }
+
+    /// The same, handing over the items a page at a time: a whole Drive
+    /// needn't be in memory at once.
+    pub async fn list_tree_pages(
         &self,
         root: &str,
         drive_id: Option<&str>,
-        mut on_page: impl FnMut(usize),
-    ) -> Result<Vec<DriveFile>> {
-        let mut out = Vec::new();
+        mut on_page: impl FnMut(Vec<DriveFile>) -> Result<()>,
+    ) -> Result<()> {
         let mut queue = vec![root.to_string()];
         while !queue.is_empty() {
             let batch: Vec<String> = queue.drain(..queue.len().min(40)).collect();
@@ -624,15 +637,14 @@ impl DriveClient {
                         queue.push(f.id.clone());
                     }
                 }
-                out.extend(l.files);
-                on_page(out.len());
+                on_page(l.files)?;
                 match l.next_page_token {
                     Some(t) => page = Some(t),
                     None => break,
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     pub async fn start_page_token(&self, drive_id: Option<&str>) -> Result<String> {

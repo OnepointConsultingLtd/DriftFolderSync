@@ -302,6 +302,7 @@ async fn stop_pairs(running: HashMap<String, Running>, status: &StatusHub) {
 }
 
 pub async fn run(no_tray: bool) -> Result<()> {
+    crate::util::limit_memory_pools();
     if ipc::daemon_running().await {
         // Launched again (e.g. from the app menu): just trigger a sync.
         let _ = ipc::request(&Request::SyncNow { pair: None }).await;
