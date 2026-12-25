@@ -36,6 +36,9 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.16" date="2026-12-25">
+      <description><p>Uses much less memory with large Drives: the list of cloud files takes about a fifth of what it did, and memory needed only for a moment is given back.</p></description>
+    </release>
     <release version="0.1.15" date="2026-12-25">
       <description><p>A folder can be switched to files on demand part-way through its first download: pause it, then switch. Importing a set-up file now points out folders that will download everything.</p></description>
     </release>
