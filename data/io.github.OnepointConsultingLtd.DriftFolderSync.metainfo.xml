@@ -36,6 +36,9 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.1.14" date="2026-12-25">
+      <description><p>Installing the AppImage now adds a menu entry that desktops show, and the driftfoldersync command follows the AppImage to its new location. Menu entries hidden by earlier versions are repaired the next time the app starts.</p></description>
+    </release>
     <release version="0.1.13" date="2026-12-07">
       <description><p>A folder that can't start because the keyring isn't ready just after logging in is retried within seconds instead of ten minutes, and its "Can't list the shared drives yet" message no longer stays in the Overview after it has started.</p></description>
     </release>
